@@ -1,4 +1,18 @@
 {
+  "0.27.1": {
+    "title": "Co je nového ve verzi 0.27.1",
+    "intro": "Tato aktualizace opravuje období seznamů pojištěnců pro pojišťovnu.",
+    "sections": [
+      {
+        "title": "Opravy",
+        "items": [
+          "Přehled pro pojišťovnu i jeho sestava v Sestavách a exportech používají zadané počáteční datum. Období končí dnešním datem podle času v Praze, nejpozději však 31. prosince roku počátečního data.",
+          "Budoucí počáteční datum je odmítnuto s upozorněním na neplatné období.",
+          "PDF uvádí skutečné období a zahrnuje pouze pojištěnce s počátkem pojištění v tomto období. Souhrnné počty a částky odpovídají vybraným pojištěncům."
+        ]
+      }
+    ]
+  },
   "0.27.0": {
     "title": "Co je nového ve verzi 0.27.0",
     "intro": "Tato aktualizace zpřehledňuje seznam pojistných událostí a opravuje filtrování přehledu pro pojišťovnu.",

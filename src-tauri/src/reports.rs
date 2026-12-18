@@ -1,3 +1,4 @@
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use printpdf::{
     path::{PaintMode, WindingOrder},
     Color, Image, ImageTransform, Line, Mm, PdfDocument, Point, Polygon, Rgb,
@@ -16,7 +17,8 @@ pub struct InsurerPdf {
     pub policyholder: String,
     pub contract_number: String,
     pub broker: String,
-    pub insurance_year: i32,
+    pub from_date: NaiveDate,
+    pub to_date: NaiveDate,
     pub rows: Vec<InsurerPdfRow>,
 }
 pub struct InsurerPdfRow {
@@ -137,9 +139,9 @@ pub fn insurer_overview_pdf(report: &InsurerPdf, destination: &Path) -> Result<(
             for (i, (label, value)) in [
                 (
                     "Počátek pojištění:",
-                    format!("1.1.{}", report.insurance_year),
+                    report.from_date.format("%d.%m.%Y").to_string(),
                 ),
-                ("Výročí PS:", format!("31.12.{}", report.insurance_year)),
+                ("Výročí PS:", report.to_date.format("%d.%m.%Y").to_string()),
             ]
             .iter()
             .enumerate()
@@ -644,7 +646,22 @@ fn footer(
     );
 }
 
-#[derive(Debug, Deserialize)]
+pub fn prague_date(now: DateTime<Utc>) -> NaiveDate {
+    now.with_timezone(&chrono_tz::Europe::Prague).date_naive()
+}
+
+pub fn prague_today() -> NaiveDate {
+    prague_date(Utc::now())
+}
+
+pub fn insurer_period_end(from: NaiveDate, today: NaiveDate) -> Result<NaiveDate, String> {
+    if from > today {
+        return Err("Neplatné období: počáteční datum nesmí být v budoucnosti.".into());
+    }
+    Ok(today.min(NaiveDate::from_ymd_opt(from.year(), 12, 31).expect("valid calendar year")))
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportFilter {
     pub kind: String,
@@ -660,6 +677,7 @@ pub struct ReportFilter {
 #[serde(rename_all = "camelCase")]
 pub struct ReportPreview {
     pub title: String,
+    pub period: Option<String>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
     pub total_rows: usize,
@@ -748,7 +766,7 @@ fn definition(kind: &str) -> Result<(&'static str, &'static str), String> {
     match kind {
         "insurer" => Ok((
             "Přehled pro pojišťovnu",
-            r#"SELECT "EvČíslo" AS "Evid. číslo", TRIM(COALESCE("Titul",'')||' '||COALESCE("Příjmení",'')||' '||COALESCE("Jméno",'')) AS "Příjmení a jméno", "RodnéČíslo" AS "Rodné číslo", TRIM(COALESCE("Adresa",'')||', '||COALESCE("Město",'')) AS "Bydliště", "PSČ", "Kategorie" AS "Pojištění", "PojistnáČástka" AS "Částka", CASE WHEN "Stát"='Slovenská republika' THEN 'SK' ELSE '' END AS "Stát" FROM "Seznam" WHERE pojisteni_rok("PojištěníOd")=?1 ORDER BY "KódOC", "Příjmení", "Jméno""#,
+            r#"SELECT "EvČíslo" AS "Evid. číslo", TRIM(COALESCE("Titul",'')||' '||COALESCE("Příjmení",'')||' '||COALESCE("Jméno",'')) AS "Příjmení a jméno", "RodnéČíslo" AS "Rodné číslo", TRIM(COALESCE("Adresa",'')||', '||COALESCE("Město",'')) AS "Bydliště", "PSČ", "Kategorie" AS "Pojištění", "PojistnáČástka" AS "Částka", CASE WHEN "Stát"='Slovenská republika' THEN 'SK' ELSE '' END AS "Stát" FROM "Seznam" WHERE insurer_calendar_date("PojištěníOd") BETWEEN ?4 AND ?5 ORDER BY "KódOC", "Příjmení", "Jméno""#,
         )),
         "oc" => Ok((
             "Sestava OC",
@@ -790,7 +808,46 @@ fn definition(kind: &str) -> Result<(&'static str, &'static str), String> {
     }
 }
 
+pub fn normalize_insurer_period(
+    filter: &ReportFilter,
+    today: NaiveDate,
+) -> Result<ReportFilter, String> {
+    let mut filter = filter.clone();
+    if filter.kind == "insurer" {
+        let from = match filter
+            .date_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(value) => NaiveDate::parse_from_str(value, "%Y-%m-%d").ok(),
+            None => NaiveDate::from_ymd_opt(filter.year, 1, 1),
+        }
+        .ok_or_else(|| "Zadejte platné počáteční datum sestavy.".to_string())?;
+        filter.year = from.year();
+        filter.date_from = Some(from.format("%Y-%m-%d").to_string());
+        filter.date_to = Some(
+            insurer_period_end(from, today)?
+                .format("%Y-%m-%d")
+                .to_string(),
+        );
+    }
+    Ok(filter)
+}
+
 pub fn preview(connection: &Connection, filter: &ReportFilter) -> Result<ReportPreview, String> {
+    preview_on_date(connection, filter, prague_today())
+}
+
+pub fn preview_on_date(
+    connection: &Connection,
+    filter: &ReportFilter,
+    today: NaiveDate,
+) -> Result<ReportPreview, String> {
+    let filter = normalize_insurer_period(filter, today)?;
+    if filter.kind == "insurer" {
+        super::register_insurer_calendar_date(connection)?;
+    }
     let (title, sql) = definition(&filter.kind)?;
     let oc = filter.organization_code.as_deref().unwrap_or_default();
     let org = filter.organization.as_deref().unwrap_or_default();
@@ -827,6 +884,8 @@ pub fn preview(connection: &Connection, filter: &ReportFilter) -> Result<ReportP
         .map_err(|_| "Sestavu se nepodařilo načíst.".to_string())?;
     Ok(ReportPreview {
         title: title.into(),
+        period: (filter.kind == "insurer")
+            .then(|| format!("Období: {} až {}", access_date(from), access_date(to))),
         columns,
         total_rows: rows.len(),
         rows,
@@ -949,6 +1008,9 @@ fn access_table_pdf(report: &ReportPreview, destination: &Path) -> Result<(), St
             &regular,
         );
         current.use_text(report.title.to_uppercase(), 16.0, Mm(7.0), Mm(194.0), &bold);
+        if let Some(period) = &report.period {
+            current.use_text(period, 8.0, Mm(7.0), Mm(189.0), &regular);
+        }
         let mut x = 7.0;
         for (index, column) in report.columns.iter().enumerate() {
             let width = widths.get(index).copied().unwrap_or(25.0);
@@ -1220,8 +1282,42 @@ pub fn audit(
 mod tests {
     use super::*;
     #[test]
+    fn insurer_period_uses_prague_today_and_rejects_future_start() {
+        for (instant, expected) in [
+            ("2026-12-17T22:59:59Z", "2026-12-17"),
+            ("2026-12-17T23:00:00Z", "2026-12-18"),
+            ("2026-06-17T21:59:59Z", "2026-06-17"),
+            ("2026-06-17T22:00:00Z", "2026-06-18"),
+            ("2026-12-31T23:00:00Z", "2027-01-01"),
+        ] {
+            let now = DateTime::parse_from_rfc3339(instant)
+                .unwrap()
+                .with_timezone(&Utc);
+            assert_eq!(prague_date(now).to_string(), expected);
+        }
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        for (start, end) in [
+            ("2026-01-01", "2026-12-18"),
+            ("2026-04-01", "2026-12-18"),
+            ("2026-10-01", "2026-12-18"),
+            ("2025-04-01", "2025-12-31"),
+            ("2026-12-18", "2026-12-18"),
+        ] {
+            assert_eq!(
+                insurer_period_end(NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap(), today)
+                    .unwrap()
+                    .to_string(),
+                end
+            );
+        }
+        assert!(insurer_period_end(today.succ_opt().unwrap(), today)
+            .unwrap_err()
+            .contains("budoucnosti"));
+    }
+    #[test]
     fn csv_quotes_semicolons_and_quotes() {
         let report = ReportPreview {
+            period: None,
             title: "Test".into(),
             columns: vec!["A".into()],
             rows: vec![vec!["x;y\"z".into()]],
@@ -1242,6 +1338,7 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         let report = ReportPreview {
+            period: None,
             title: "Pojistné události / HVP".into(),
             columns: vec![
                 "Poř.".into(),
@@ -1286,6 +1383,7 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         let report = ReportPreview {
+            period: None,
             title: "Sestava OC".into(),
             columns: vec![
                 "Evid. číslo".into(),
@@ -1359,7 +1457,8 @@ mod tests {
                 policyholder: "Federace vlakových čet".into(),
                 contract_number: "650 12 00002".into(),
                 broker: "Abaccus finance s.r.o.".into(),
-                insurance_year: 2027,
+                from_date: NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+                to_date: NaiveDate::from_ymd_opt(2027, 12, 31).unwrap(),
                 rows,
             },
             &destination,
@@ -1401,7 +1500,8 @@ mod tests {
             policyholder: "Federace vlakových čet".into(),
             contract_number: "650 12 00002".into(),
             broker: "Abaccus finance s.r.o.".into(),
-            insurance_year: 2026,
+            from_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            to_date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
             rows,
         };
         let summary = insurer_summary(&report).unwrap();

@@ -1,3 +1,4 @@
+import { insurerPeriodEnd } from "./ui/insurerPeriod";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -2691,8 +2692,8 @@ export default function App() {
             <label>Pojistný rok<input type="number" min="1900" max="2999" value={reportFilter.year} onChange={(event)=>setReportFilter({...reportFilter,year:Number(event.target.value)})}/></label>
             <label>Kód OC<select value={reportFilter.organizationCode} onChange={(event)=>setReportFilter({...reportFilter,organizationCode:event.target.value})}><option value="">Všechny</option><option value="1">OC 1</option><option value="2">OC 2</option></select></label>
             <label>Základní organizace<input value={reportFilter.organization} onChange={(event)=>setReportFilter({...reportFilter,organization:event.target.value})}/></label>
-            <label>Datum od<input type="date" value={reportFilter.dateFrom} onChange={(event)=>setReportFilter({...reportFilter,dateFrom:event.target.value})}/></label>
-            <label>Datum do<input type="date" value={reportFilter.dateTo} onChange={(event)=>setReportFilter({...reportFilter,dateTo:event.target.value})}/></label>
+            <label>Datum od<input type="date" value={reportFilter.dateFrom} onChange={(event)=>{ const dateFrom=event.target.value; setReportFilter({...reportFilter,dateFrom,...(reportFilter.kind === "insurer" && dateFrom ? {year:Number(dateFrom.slice(0,4)),dateTo:insurerPeriodEnd(dateFrom)} : {})}); if(reportFilter.kind === "insurer") setOperationalReport(null); }}/></label>
+            <label>Datum do<input type="date" value={reportFilter.kind === "insurer" ? insurerPeriodEnd(reportFilter.dateFrom || `${reportFilter.year}-01-01`) : reportFilter.dateTo} disabled={reportFilter.kind === "insurer"} onChange={(event)=>setReportFilter({...reportFilter,dateTo:event.target.value})}/></label>
             <label>Člen / ev. číslo / rodné číslo<input value={reportFilter.search} onChange={(event)=>setReportFilter({...reportFilter,search:event.target.value})}/></label>
           </div>
           <div className="form-actions"><button className="primary" disabled={reportBusy} onClick={()=>void previewOperationalReport()}><Search/> Náhled</button><button disabled={reportBusy} onClick={()=>void exportOperationalReport("pdf")}><FileText/> Export PDF</button><button disabled={reportBusy} onClick={()=>void exportOperationalReport("csv")}><Upload/> Export CSV</button></div>

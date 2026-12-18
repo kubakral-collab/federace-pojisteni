@@ -2160,7 +2160,7 @@ fn get_insurer_overview(
     let from_date = NaiveDate::parse_from_str(from_date.trim(), "%Y-%m-%d")
         .map_err(|_| "Zadejte platné datum ve formátu DD.MM.RRRR.".to_string())?;
     let connection = open_read_only(&path)?;
-    insurer_overview_from_date(&connection, from_date)
+    insurer_overview_from_date(&connection, from_date, reports::prague_today())
 }
 
 // PojištěníOd is a calendar date, including when legacy data carries a time.
@@ -2187,10 +2187,7 @@ fn insurer_calendar_date(value: &str) -> Option<NaiveDate> {
         })
 }
 
-fn insurer_overview_from_date(
-    connection: &Connection,
-    from_date: NaiveDate,
-) -> Result<InsurerOverview, String> {
+fn register_insurer_calendar_date(connection: &Connection) -> Result<(), String> {
     connection
         .create_scalar_function(
             "insurer_calendar_date",
@@ -2205,12 +2202,28 @@ fn insurer_overview_from_date(
             },
         )
         .map_err(|_| "Přehled pro pojišťovnu se nepodařilo načíst.".to_string())?;
-    let sql = format!("{MEMBER_SELECT} WHERE insurer_calendar_date(\"PojištěníOd\") >= ?1 ORDER BY insurer_calendar_date(\"PojištěníOd\"), CAST(\"EvČíslo\" AS INTEGER), \"Příjmení\"");
+    Ok(())
+}
+
+fn insurer_overview_from_date(
+    connection: &Connection,
+    from_date: NaiveDate,
+    today: NaiveDate,
+) -> Result<InsurerOverview, String> {
+    let to_date = reports::insurer_period_end(from_date, today)?;
+    register_insurer_calendar_date(connection)?;
+    let sql = format!("{MEMBER_SELECT} WHERE insurer_calendar_date(\"PojištěníOd\") BETWEEN ?1 AND ?2 ORDER BY insurer_calendar_date(\"PojištěníOd\"), CAST(\"EvČíslo\" AS INTEGER), \"Příjmení\"");
     let mut statement = connection
         .prepare(&sql)
         .map_err(|_| "Přehled pro pojišťovnu se nepodařilo načíst.".to_string())?;
     let members = statement
-        .query_map([from_date.format("%Y-%m-%d").to_string()], map_member)
+        .query_map(
+            [
+                from_date.format("%Y-%m-%d").to_string(),
+                to_date.format("%Y-%m-%d").to_string(),
+            ],
+            map_member,
+        )
         .map_err(|_| "Přehled pro pojišťovnu se nepodařilo načíst.".to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| "Přehled pro pojišťovnu se nepodařilo načíst.".to_string())?;
@@ -2276,7 +2289,8 @@ fn export_insurer_overview_pdf(
     let date = NaiveDate::parse_from_str(from_date.trim(), "%Y-%m-%d")
         .map_err(|_| "Zadejte platné datum.".to_string())?;
     let connection = open_read_only(&working_database_path(&app)?)?;
-    let overview = insurer_overview_from_date(&connection, date)?;
+    let today = reports::prague_today();
+    let overview = insurer_overview_from_date(&connection, date, today)?;
     let actual_ids = overview
         .members
         .iter()
@@ -2302,7 +2316,8 @@ fn export_insurer_overview_pdf(
             policyholder: settings.policyholder,
             contract_number: settings.contract_number,
             broker: settings.broker,
-            insurance_year: overview.insurance_year,
+            from_date: date,
+            to_date: reports::insurer_period_end(date, today)?,
             rows,
         },
         &destination,
@@ -3330,13 +3345,15 @@ fn export_operational_report(
     format: String,
 ) -> Result<Option<String>, String> {
     let user = authenticated_user(&state)?;
+    let today = reports::prague_today();
+    let filter = reports::normalize_insurer_period(&filter, today)?;
     if format != "csv" && format != "pdf" {
         return Err("Nepodporovaný formát sestavy.".into());
     }
     let path = working_database_path(&app)?;
     ensure_current_insurance_year(&path)?;
     let connection = open_write(&path)?;
-    let report = reports::preview(&connection, &filter)?;
+    let report = reports::preview_on_date(&connection, &filter, today)?;
     let safe_title =
         deunicode::deunicode(&report.title).replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     let filename = format!(
@@ -5561,6 +5578,9 @@ mod tests {
             "01/04/2026",
             "",
             "invalid",
+            "2027-01-01",
+            "2027-04-01",
+            "2026-12-31T23:59:59-02:00",
         ];
         for (index, date) in dates.iter().enumerate() {
             connection.execute(
@@ -5571,18 +5591,102 @@ mod tests {
         }
         drop(connection);
         let connection = open_read_only(&database).unwrap();
-        let overview =
-            insurer_overview_from_date(&connection, NaiveDate::from_ymd_opt(2026, 4, 1).unwrap())
-                .unwrap();
+        let overview = insurer_overview_from_date(
+            &connection,
+            NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2027, 12, 31).unwrap(),
+        )
+        .unwrap();
         let mut ids = overview
             .members
             .iter()
             .map(|m| m.row_id)
             .collect::<Vec<_>>();
         ids.sort_unstable();
-        assert_eq!(ids, vec![3, 4, 5, 7, 8, 10, 11]);
-        assert_eq!(overview.total_premium, 4900);
-        assert_eq!(overview.total_paid, 3500);
+        assert_eq!(ids, vec![3, 4, 5, 7, 8, 10, 11, 16]);
+        assert_eq!(overview.total_premium, 5600);
+        assert_eq!(overview.total_paid, 4000);
+        for (start, expected) in [
+            ("2026-01-01", vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16]),
+            ("2026-04-01", vec![3, 4, 5, 7, 8, 10, 11, 16]),
+            ("2026-07-01", vec![16]),
+            ("2026-10-01", vec![16]),
+            ("2027-04-01", vec![15]),
+        ] {
+            let start_date = NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap();
+            let overview = insurer_overview_from_date(
+                &connection,
+                start_date,
+                NaiveDate::from_ymd_opt(2027, 12, 31).unwrap(),
+            )
+            .unwrap();
+            let mut overview_ids = overview
+                .members
+                .iter()
+                .map(|m| m.row_id)
+                .collect::<Vec<_>>();
+            overview_ids.sort_unstable();
+            assert_eq!(overview_ids, expected, "overview {start}");
+            assert_eq!(overview.total_premium, expected.len() as i64 * 700);
+            let filter = reports::ReportFilter {
+                kind: "insurer".into(),
+                year: 2099,
+                date_from: Some(start.into()),
+                date_to: Some("2028-06-30".into()),
+                organization_code: None,
+                organization: None,
+                search: None,
+            };
+            let normalized = reports::normalize_insurer_period(
+                &filter,
+                NaiveDate::from_ymd_opt(2027, 12, 31).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(normalized.year, start_date.year());
+            assert_eq!(
+                normalized.date_to.as_deref(),
+                Some(format!("{}-12-31", start_date.year()).as_str())
+            );
+            let report = reports::preview_on_date(
+                &connection,
+                &filter,
+                NaiveDate::from_ymd_opt(2027, 12, 31).unwrap(),
+            )
+            .unwrap();
+            let mut report_ids = report
+                .rows
+                .iter()
+                .map(|r| r[0].parse::<i64>().unwrap())
+                .collect::<Vec<_>>();
+            report_ids.sort_unstable();
+            assert_eq!(report_ids, expected, "operational report {start}");
+            assert_eq!(
+                report
+                    .rows
+                    .iter()
+                    .map(|r| r[6].parse::<i64>().unwrap())
+                    .sum::<i64>(),
+                overview.total_premium
+            );
+            assert_eq!(
+                report.period.as_deref(),
+                Some(
+                    format!(
+                        "Období: {} až 31.12.{}",
+                        start_date.format("%d.%m.%Y"),
+                        start_date.year()
+                    )
+                    .as_str()
+                )
+            );
+            if start == "2026-04-01" {
+                let destination = std::env::var_os("FED_PDF_QA_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| database.parent().unwrap().to_path_buf())
+                    .join("operational-insurer-april.pdf");
+                reports::pdf(&report, &destination).unwrap();
+            }
+        }
         // This is the same adapter used by the PDF command, fed by the UI query.
         let rows = insurer_pdf_rows(&overview);
         assert_eq!(rows.len(), overview.members.len());
@@ -5603,7 +5707,7 @@ mod tests {
             rows.iter().map(|row| row.premium).sum::<i64>(),
             overview.total_premium
         );
-        assert_eq!(rows.iter().map(|row| row.unused_premium).sum::<i64>(), 700);
+        assert_eq!(rows.iter().map(|row| row.unused_premium).sum::<i64>(), 800);
         let destination = std::env::var_os("FED_PDF_QA_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| database.parent().unwrap().to_path_buf())
@@ -5613,7 +5717,8 @@ mod tests {
                 policyholder: "TEST".into(),
                 contract_number: "TEST".into(),
                 broker: "TEST".into(),
-                insurance_year: overview.insurance_year,
+                from_date: NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+                to_date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
                 rows,
             },
             &destination,
@@ -5635,6 +5740,108 @@ mod tests {
     }
 
     #[test]
+    fn insurer_both_exports_stop_at_prague_today() {
+        let (_directory, database) = synthetic_database();
+        let connection = open_write(&database).unwrap();
+        connection.execute("DELETE FROM Seznam", []).unwrap();
+        for (index, date) in [
+            "2025-04-01",
+            "2025-12-31",
+            "2026-03-31",
+            "2026-04-01",
+            "2026-12-18T23:59:59+01:00",
+            "2026-12-19",
+            "2027-01-01",
+            "2026-01-01",
+        ]
+        .iter()
+        .enumerate()
+        {
+            connection.execute(r#"INSERT INTO "Seznam" ("Identifikátor","EvČíslo","PojištěníOd","Příjmení","RočPojistné","Kategorie","Ztráta","PojistnáČástka","SkutÚhrada","PojistNespotř")
+                VALUES (?1,?1,?2,'TEST',240000,'B',-1,700,500,100)"#, params![index as i64 + 1, date]).unwrap();
+        }
+        drop(connection);
+        let connection = open_read_only(&database).unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+        for (start, expected, end) in [
+            ("2026-01-01", vec![3, 4, 5, 8], "2026-12-18"),
+            ("2026-04-01", vec![4, 5], "2026-12-18"),
+            ("2026-10-01", vec![5], "2026-12-18"),
+            ("2025-04-01", vec![1, 2], "2025-12-31"),
+            ("2026-12-18", vec![5], "2026-12-18"),
+        ] {
+            let from = NaiveDate::parse_from_str(start, "%Y-%m-%d").unwrap();
+            let overview = insurer_overview_from_date(&connection, from, today).unwrap();
+            let mut ids = overview
+                .members
+                .iter()
+                .map(|m| m.row_id)
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+            assert_eq!(overview.total_premium, expected.len() as i64 * 700);
+            let filter = reports::ReportFilter {
+                kind: "insurer".into(),
+                year: 2099,
+                date_from: Some(start.into()),
+                date_to: Some("2099-12-31".into()),
+                organization_code: None,
+                organization: None,
+                search: None,
+            };
+            let normalized = reports::normalize_insurer_period(&filter, today).unwrap();
+            assert_eq!(normalized.date_to.as_deref(), Some(end));
+            let report = reports::preview_on_date(&connection, &filter, today).unwrap();
+            let mut ids = report
+                .rows
+                .iter()
+                .map(|r| r[0].parse::<i64>().unwrap())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+            let directory = std::env::var_os("FED_PDF_QA_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| database.parent().unwrap().to_path_buf());
+            if start == "2026-04-01" || start == "2025-04-01" {
+                reports::pdf(
+                    &report,
+                    &directory.join(format!("period-operational-{start}.pdf")),
+                )
+                .unwrap();
+                reports::insurer_overview_pdf(
+                    &reports::InsurerPdf {
+                        policyholder: "TEST".into(),
+                        contract_number: "TEST".into(),
+                        broker: "TEST".into(),
+                        from_date: from,
+                        to_date: reports::insurer_period_end(from, today).unwrap(),
+                        rows: insurer_pdf_rows(&overview),
+                    },
+                    &directory.join(format!("period-overview-{start}.pdf")),
+                )
+                .unwrap();
+            }
+        }
+        let future = today.succ_opt().unwrap();
+        assert!(insurer_overview_from_date(&connection, future, today)
+            .err()
+            .unwrap()
+            .contains("budoucnosti"));
+        let filter = reports::ReportFilter {
+            kind: "insurer".into(),
+            year: 2026,
+            date_from: Some(future.to_string()),
+            date_to: None,
+            organization_code: None,
+            organization: None,
+            search: None,
+        };
+        assert!(reports::preview_on_date(&connection, &filter, today)
+            .unwrap_err()
+            .contains("budoucnosti"));
+    }
+
+    #[test]
     fn insurer_calendar_dates_reject_invalid_days_and_keep_leap_day() {
         assert_eq!(insurer_calendar_date("2026-02-30"), None);
         assert_eq!(insurer_calendar_date("31.04.2026"), None);
@@ -5649,18 +5856,24 @@ mod tests {
     fn insurer_overview_filters_by_insurance_start_date() {
         let (_directory, database) = synthetic_database();
         let connection = open_read_only(&database).unwrap();
-        let from_2026 =
-            insurer_overview_from_date(&connection, NaiveDate::from_ymd_opt(2026, 1, 1).unwrap())
-                .unwrap();
+        let from_2026 = insurer_overview_from_date(
+            &connection,
+            NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2027, 12, 31).unwrap(),
+        )
+        .unwrap();
         assert_eq!(from_2026.members.len(), 60);
         assert!(from_2026.members.iter().all(|member| member
             .insurance_from
             .as_deref()
             .unwrap_or_default()
             .starts_with("2026-")));
-        let after_2026 =
-            insurer_overview_from_date(&connection, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())
-                .unwrap();
+        let after_2026 = insurer_overview_from_date(
+            &connection,
+            NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+            NaiveDate::from_ymd_opt(2027, 12, 31).unwrap(),
+        )
+        .unwrap();
         assert!(after_2026.members.is_empty());
     }
 
