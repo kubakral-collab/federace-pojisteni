@@ -55,9 +55,11 @@ pub struct TariffRateInput {
 }
 
 pub fn ensure_schema(connection: &Connection) -> rusqlite::Result<()> {
+    crate::insurers::ensure_schema(connection)?;
     connection.execute_batch(
         r#"CREATE TABLE IF NOT EXISTS "sazby_pojistneho" (
                "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+               "pojistovna_id" INTEGER REFERENCES CiselnikPojistoven(Id),
                "pojistna_castka" INTEGER NOT NULL CHECK ("pojistna_castka" > 0),
                "kategorie" TEXT NOT NULL CHECK ("kategorie" IN ('A', 'B', 'C')),
                "pojisteni_ztraty" INTEGER NOT NULL CHECK ("pojisteni_ztraty" IN (0, 1)),
@@ -149,7 +151,7 @@ pub fn calculate(
     let premium: Option<i64> = connection
         .query_row(
             r#"SELECT "rocni_pojistne" FROM "sazby_pojistneho"
-               WHERE "pojistna_castka" = ?1
+               WHERE pojistovna_id IS NULL AND "pojistna_castka" = ?1
                  AND "kategorie" = ?2
                  AND "pojisteni_ztraty" = ?3
                  AND "aktivni" = 1
@@ -176,7 +178,7 @@ pub fn calculate(
 pub fn insured_amounts(connection: &Connection) -> rusqlite::Result<Vec<i64>> {
     let mut statement = connection.prepare(
         r#"SELECT DISTINCT "pojistna_castka" FROM "sazby_pojistneho"
-           WHERE "aktivni" = 1 ORDER BY "pojistna_castka""#,
+           WHERE pojistovna_id IS NULL AND "aktivni" = 1 ORDER BY "pojistna_castka""#,
     )?;
     let amounts = statement
         .query_map([], |row| row.get(0))?
@@ -188,7 +190,7 @@ pub fn application_amounts(connection: &Connection, date: NaiveDate) -> rusqlite
     let mut statement = connection.prepare(
         r#"SELECT "pojistna_castka"
            FROM "sazby_pojistneho"
-           WHERE "aktivni" = 1
+           WHERE pojistovna_id IS NULL AND "aktivni" = 1
              AND date("platnost_od") <= date(?1)
              AND ("platnost_do" IS NULL OR date("platnost_do") >= date(?1))
            GROUP BY "pojistna_castka"
@@ -201,15 +203,16 @@ pub fn application_amounts(connection: &Connection, date: NaiveDate) -> rusqlite
     amounts
 }
 
-pub fn list(connection: &Connection) -> rusqlite::Result<Vec<TariffRate>> {
+pub fn list(connection: &Connection, owner: Option<i64>) -> rusqlite::Result<Vec<TariffRate>> {
     let mut statement = connection.prepare(
         r#"SELECT "id", "pojistna_castka", "kategorie", "pojisteni_ztraty",
                   "rocni_pojistne", "platnost_od", "platnost_do", "aktivni", "poznamka"
            FROM "sazby_pojistneho"
+           WHERE pojistovna_id IS ?1
            ORDER BY "pojistna_castka", "kategorie", "pojisteni_ztraty", date("platnost_od") DESC"#,
     )?;
     let rates = statement
-        .query_map([], |row| {
+        .query_map([owner], |row| {
             Ok(TariffRate {
                 id: row.get(0)?,
                 insured_amount: row.get(1)?,
@@ -227,6 +230,14 @@ pub fn list(connection: &Connection) -> rusqlite::Result<Vec<TariffRate>> {
 }
 
 pub fn save(connection: &Connection, input: TariffRateInput) -> Result<i64, String> {
+    save_for(connection, None, input)
+}
+
+pub fn save_for(
+    connection: &Connection,
+    owner: Option<i64>,
+    input: TariffRateInput,
+) -> Result<i64, String> {
     if input.insured_amount <= 0
         || input.annual_premium < 0
         || !matches!(input.category.as_str(), "A" | "B" | "C")
@@ -248,7 +259,7 @@ pub fn save(connection: &Connection, input: TariffRateInput) -> Result<i64, Stri
     let overlap: i64 = connection
         .query_row(
             r#"SELECT COUNT(*) FROM "sazby_pojistneho"
-               WHERE "pojistna_castka" = ?1
+               WHERE pojistovna_id IS ?7 AND "pojistna_castka" = ?1
                  AND "kategorie" = ?2
                  AND "pojisteni_ztraty" = ?3
                  AND "id" <> COALESCE(?4, -1)
@@ -260,7 +271,8 @@ pub fn save(connection: &Connection, input: TariffRateInput) -> Result<i64, Stri
                 i64::from(input.loss_insurance),
                 input.id,
                 valid_to.map(|date| date.format("%Y-%m-%d").to_string()),
-                valid_from.format("%Y-%m-%d").to_string()
+                valid_from.format("%Y-%m-%d").to_string(),
+                owner
             ],
             |row| row.get(0),
         )
@@ -280,7 +292,7 @@ pub fn save(connection: &Connection, input: TariffRateInput) -> Result<i64, Stri
                    SET "pojistna_castka" = ?1, "kategorie" = ?2, "pojisteni_ztraty" = ?3,
                        "rocni_pojistne" = ?4, "platnost_od" = ?5, "platnost_do" = ?6,
                        "aktivni" = ?7, "poznamka" = ?8, "updated_at" = datetime('now')
-                   WHERE "id" = ?9"#,
+                   WHERE "id" = ?9 AND pojistovna_id IS ?10"#,
                 params![
                     input.insured_amount,
                     input.category,
@@ -290,7 +302,8 @@ pub fn save(connection: &Connection, input: TariffRateInput) -> Result<i64, Stri
                     valid_to,
                     i64::from(input.active),
                     note,
-                    id
+                    id,
+                    owner
                 ],
             )
             .map_err(|_| "Sazbu se nepodařilo uložit.")?;
@@ -303,8 +316,8 @@ pub fn save(connection: &Connection, input: TariffRateInput) -> Result<i64, Stri
             .execute(
                 r#"INSERT INTO "sazby_pojistneho"
                    ("pojistna_castka", "kategorie", "pojisteni_ztraty", "rocni_pojistne",
-                    "platnost_od", "platnost_do", "aktivni", "poznamka")
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"#,
+                    "platnost_od", "platnost_do", "aktivni", "poznamka", "pojistovna_id")
+                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"#,
                 params![
                     input.insured_amount,
                     input.category,
@@ -313,7 +326,8 @@ pub fn save(connection: &Connection, input: TariffRateInput) -> Result<i64, Stri
                     valid_from.format("%Y-%m-%d").to_string(),
                     valid_to,
                     i64::from(input.active),
-                    note
+                    note,
+                    owner
                 ],
             )
             .map_err(|_| "Sazbu se nepodařilo uložit.")?;
@@ -327,7 +341,7 @@ mod tests {
     #[test]
     fn partial_year_premium_is_rounded_up_only_after_full_calculation() {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(r#"CREATE TABLE "sazby_pojistneho"("pojistna_castka" INTEGER,"kategorie" TEXT,"pojisteni_ztraty" INTEGER,"rocni_pojistne" INTEGER,"platnost_od" TEXT,"platnost_do" TEXT,"aktivni" INTEGER);INSERT INTO "sazby_pojistneho" VALUES(200000,'B',0,1001,'2020-01-01',NULL,1);"#).unwrap();
+        c.execute_batch(r#"CREATE TABLE "sazby_pojistneho"("pojistna_castka" INTEGER,"kategorie" TEXT,"pojisteni_ztraty" INTEGER,"rocni_pojistne" INTEGER,"platnost_od" TEXT,"platnost_do" TEXT,"aktivni" INTEGER, pojistovna_id INTEGER);INSERT INTO "sazby_pojistneho" VALUES(200000,'B',0,1001,'2020-01-01',NULL,1,NULL);"#).unwrap();
         let result = calculate(
             &c,
             "B",

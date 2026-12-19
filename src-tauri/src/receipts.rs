@@ -1,5 +1,5 @@
 use crate::email_service::{self, EmailMessage};
-use chrono::Local;
+use chrono::{Datelike, Local, NaiveDate};
 use lopdf::{Document as LoDocument, Object as LoObject, ObjectId as LoObjectId};
 use printpdf::{
     path::{PaintMode, WindingOrder},
@@ -13,7 +13,8 @@ use std::{collections::BTreeMap, fs::File, io::BufWriter, path::Path};
 const TEMPLATE_1: &[u8] = include_bytes!("../resources/receipt-template-1.png");
 const TEMPLATE_2: &[u8] = include_bytes!("../resources/receipt-template-2.png");
 const TEMPLATE_3: &[u8] = include_bytes!("../resources/receipt-template-3.png");
-const TEMPLATE_YEAR: i32 = 2026;
+pub const DRAFT_YEAR: i32 = 2027;
+const TEMPLATE_YEARS: &[i32] = &[2026];
 const TEMPLATE_POLICYHOLDER: &str = "Federace vlakových čet - presidium";
 const TEMPLATE_CONTRACT_NUMBER: &str = "650 12 00002";
 
@@ -193,9 +194,12 @@ pub fn load_basis(
     year: i32,
 ) -> Result<PaymentDocumentBasis, String> {
     let data = snapshot(connection, row_id, year)?;
-    validate_required(&data)?;
+    validate_required(&data, year)?;
     let settings = load_settings(connection)?;
-    validate_template_settings(&settings)?;
+    if year != DRAFT_YEAR {
+        validate_template_year(year)?;
+        validate_template_settings(&settings)?;
+    }
     let mut statement = connection.prepare(
         r#"SELECT "DatumPrijeti" FROM "PlatbyClenu"
            WHERE "PojistnyZaznamRowId"=?1 ORDER BY "DatumPrijeti", "Id""#,
@@ -222,7 +226,11 @@ pub fn load_basis(
         prescribed_premium: data.premium,
         paid_amount: data.paid,
         payment_dates,
-        contract_number: settings.contract_number,
+        contract_number: if year == DRAFT_YEAR {
+            "Bude doplněno".into()
+        } else {
+            settings.contract_number
+        },
         insurance_status: if data.termination.trim().is_empty() {
             "Aktivní".into()
         } else {
@@ -233,7 +241,17 @@ pub fn load_basis(
     })
 }
 
-fn validate_required(snapshot: &Snapshot) -> Result<(), String> {
+pub fn validate_template_year(year: i32) -> Result<(), String> {
+    if TEMPLATE_YEARS.contains(&year) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Pro pojistný rok {year} není k dispozici schválená šablona dokladu."
+        ))
+    }
+}
+
+fn validate_required(snapshot: &Snapshot, year: i32) -> Result<(), String> {
     let required = [
         ("interní identifikátor člena", snapshot.identifier.trim()),
         ("jméno", snapshot.first_name.trim()),
@@ -264,15 +282,15 @@ fn validate_required(snapshot: &Snapshot) -> Result<(), String> {
     {
         return Err("Doklad nelze vystavit: evidenční číslo není platné kladné číslo.".into());
     }
-    if !snapshot
-        .insurance_from
-        .starts_with(&format!("{TEMPLATE_YEAR}-"))
-        || !snapshot
-            .insurance_to
-            .starts_with(&format!("{TEMPLATE_YEAR}-"))
-    {
+    let parse = |value: &str| {
+        NaiveDate::parse_from_str(value.get(..10).unwrap_or(value), "%Y-%m-%d")
+            .map_err(|_| "Doklad nelze vystavit: neplatné datum pojištění.".to_string())
+    };
+    let start = parse(&snapshot.insurance_from)?;
+    let end = parse(&snapshot.insurance_to)?;
+    if start.year() != year || end.year() != year || end < start {
         return Err(format!(
-            "Doklad nelze vystavit: dodaná šablona je určena pouze pro pojistný rok {TEMPLATE_YEAR}."
+            "Doklad nelze vystavit: zkontrolujte období pojištění pro rok {year}."
         ));
     }
     Ok(())
@@ -417,6 +435,23 @@ fn create_pdf(snapshot: &Snapshot, issued_on: &str, path: &Path) -> Result<Vec<u
     add_background(&layer, TEMPLATE_2)?;
     white_box(&layer, 12.3, 50.0, 182.2, 43.5);
     layer.set_fill_color(Color::Rgb(Rgb::new(0.18, 0.46, 0.55, None)));
+    draw_member_details(&layer, snapshot, &regular, &bold)?;
+    let (page3, layer3) = document.add_page(Mm(210.0), Mm(297.0), "Strana 3");
+    add_background(&document.get_page(page3).get_layer(layer3), TEMPLATE_3)?;
+    document
+        .save(&mut BufWriter::new(
+            File::create(path).map_err(|_| "PDF se nepodařilo uložit.".to_string())?,
+        ))
+        .map_err(|_| "PDF se nepodařilo vytvořit.".to_string())?;
+    std::fs::read(path).map_err(|_| "PDF se nepodařilo načíst.".to_string())
+}
+
+fn draw_member_details(
+    layer: &printpdf::PdfLayerReference,
+    snapshot: &Snapshot,
+    regular: &printpdf::IndirectFontRef,
+    bold: &printpdf::IndirectFontRef,
+) -> Result<(), String> {
     let name = format!("{} {}", snapshot.last_name, snapshot.first_name)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -441,7 +476,7 @@ fn create_pdf(snapshot: &Snapshot, issued_on: &str, path: &Path) -> Result<Vec<u
         (65.85, 54.30, "Uhrazené pojistné:"),
     ];
     for (x, y, text) in labels {
-        layer.use_text(text, 10.0, Mm(x), Mm(y), &regular);
+        layer.use_text(text, 10.0, Mm(x), Mm(y), regular);
     }
     let values = [
         (45.80, 89.88, 12.0, name),
@@ -458,16 +493,171 @@ fn create_pdf(snapshot: &Snapshot, issued_on: &str, path: &Path) -> Result<Vec<u
         (97.70, 54.30, 10.0, money(snapshot.paid)),
     ];
     for (x, y, size, text) in values {
-        layer.use_text(text, size, Mm(x), Mm(y), &bold);
+        layer.use_text(text, size, Mm(x), Mm(y), bold);
     }
-    let (page3, layer3) = document.add_page(Mm(210.0), Mm(297.0), "Strana 3");
-    add_background(&document.get_page(page3).get_layer(layer3), TEMPLATE_3)?;
-    document
-        .save(&mut BufWriter::new(
-            File::create(path).map_err(|_| "PDF se nepodařilo uložit.".to_string())?,
-        ))
-        .map_err(|_| "PDF se nepodařilo vytvořit.".to_string())?;
-    std::fs::read(path).map_err(|_| "PDF se nepodařilo načíst.".to_string())
+    Ok(())
+}
+
+pub fn draft_pdf(db: &Connection, ids: &[i64]) -> Result<Vec<u8>, String> {
+    if ids.is_empty() {
+        return Err("Žádný člen neodpovídá zadaným filtrům.".into());
+    }
+    let policyholder = load_settings(db)?.policyholder;
+    let (doc, page, layer) = PdfDocument::new(
+        "Návrh potvrzení o pojištění",
+        Mm(210.),
+        Mm(297.),
+        "Certifikát",
+    );
+    let regular = doc
+        .add_external_font(regular_font_file()?)
+        .map_err(|_| "Chybí písmo dokladu.")?;
+    let bold = doc
+        .add_external_font(bold_font_file()?)
+        .map_err(|_| "Chybí písmo dokladu.")?;
+    let date = crate::reports::prague_today()
+        .format("%d.%m.%Y")
+        .to_string();
+    for (index, &id) in ids.iter().enumerate() {
+        let data = snapshot(db, id, DRAFT_YEAR)?;
+        validate_required(&data, DRAFT_YEAR).map_err(|err| format!("Záznam {id}: {err}"))?;
+        if data.paid < data.premium {
+            return Err("Návrh lze vytvořit až po úplné úhradě pojistného.".into());
+        }
+        let (p, l) = if index == 0 {
+            (page, layer)
+        } else {
+            doc.add_page(Mm(210.), Mm(297.), "Certifikát")
+        };
+        let first = doc.get_page(p).get_layer(l);
+        let (p, l) = doc.add_page(Mm(210.), Mm(297.), "Potvrzení o úhradě");
+        let second = doc.get_page(p).get_layer(l);
+        for (page_no, sheet) in [&first, &second].into_iter().enumerate() {
+            sheet.set_fill_color(Color::Rgb(Rgb::new(0.94, 0.96, 0.97, None)));
+            sheet.add_rect(
+                printpdf::Rect::new(Mm(10.), Mm(277.), Mm(200.), Mm(287.))
+                    .with_mode(PaintMode::Fill),
+            );
+            sheet.set_fill_color(Color::Rgb(Rgb::new(0.60, 0.24, 0.08, None)));
+            sheet.use_text(
+                "NÁVRH   /   NESLOUŽÍ JAKO PLATNÝ DOKLAD",
+                11.,
+                Mm(14.),
+                Mm(281.),
+                &bold,
+            );
+            sheet.set_fill_color(Color::Rgb(Rgb::new(0.18, 0.46, 0.55, None)));
+            sheet.use_text(
+                format!("Pojistný rok {DRAFT_YEAR}"),
+                10.,
+                Mm(169.),
+                Mm(281.),
+                &bold,
+            );
+            sheet.use_text(
+                format!(
+                    "Evidenční číslo   {}     /     Osobní údaje pojištěného",
+                    registration_number(&data)?
+                ),
+                9.,
+                Mm(14.),
+                Mm(12.),
+                &regular,
+            );
+            sheet.use_text(format!("{} / 2", page_no + 1), 9., Mm(185.), Mm(12.), &bold);
+        }
+        first.use_text("CERTIFIKÁT O POJIŠTĚNÍ", 21., Mm(64.), Mm(240.), &bold);
+        for (y, label, value) in [
+            (218., "Pojistník", policyholder.as_str()),
+            (186., "Pojistitel", "Bude doplněno"),
+            (168., "Pojistná smlouva č.", "Bude doplněno"),
+            (154., "Makléř", "Bude doplněno"),
+        ] {
+            first.use_text(label, 12., Mm(14.), Mm(y), &regular);
+            first.use_text(value, 12., Mm(61.), Mm(y), &bold);
+        }
+        first.use_text(
+            "Pojištění odpovědnosti zaměstnance za škodu způsobenou",
+            15.,
+            Mm(14.),
+            Mm(130.),
+            &bold,
+        );
+        first.use_text(
+            "zaměstnavateli při výkonu povolání",
+            15.,
+            Mm(14.),
+            Mm(123.),
+            &bold,
+        );
+        first.use_text(
+            format!(
+                "Pojistné období od {} do {}",
+                cz_date(&data.insurance_from),
+                cz_date(&data.insurance_to)
+            ),
+            12.,
+            Mm(14.),
+            Mm(105.),
+            &regular,
+        );
+        first.use_text(
+            "Údaje pojištěného a přehled úhrady jsou na druhé straně.",
+            12.,
+            Mm(14.),
+            Mm(94.),
+            &regular,
+        );
+        first.use_text(
+            format!("Návrh ze dne {date}"),
+            11.,
+            Mm(14.),
+            Mm(34.),
+            &regular,
+        );
+        first.use_text(
+            "________________________________",
+            11.,
+            Mm(130.),
+            Mm(34.),
+            &regular,
+        );
+        first.use_text(
+            "Razítko a podpis pojistitele",
+            10.,
+            Mm(139.),
+            Mm(28.),
+            &regular,
+        );
+        second.use_text(
+            "Pokyny pro případ pojistné události",
+            16.,
+            Mm(14.),
+            Mm(256.),
+            &bold,
+        );
+        second.use_text(
+            "Pokyny a kontakty budou doplněny po potvrzení údajů pojišťovny.",
+            11.,
+            Mm(14.),
+            Mm(244.),
+            &regular,
+        );
+        second.use_text(
+            "Potvrzení o úhradě pojistného",
+            17.,
+            Mm(66.),
+            Mm(110.),
+            &bold,
+        );
+        second.set_outline_color(Color::Rgb(Rgb::new(0.18, 0.46, 0.55, None)));
+        second.add_rect(
+            printpdf::Rect::new(Mm(12.), Mm(49.), Mm(198.), Mm(96.)).with_mode(PaintMode::Stroke),
+        );
+        draw_member_details(&second, &data, &regular, &bold)?;
+    }
+    doc.save_to_bytes()
+        .map_err(|_| "Návrh PDF se nepodařilo vytvořit.".into())
 }
 
 fn map_receipt(row: &rusqlite::Row<'_>) -> rusqlite::Result<Receipt> {
@@ -519,8 +709,9 @@ pub fn create_if_eligible(
     if automatic && !settings.automatic_creation {
         return Ok(None);
     }
+    validate_template_year(year)?;
     let mut data = snapshot(&connection, row_id, year)?;
-    validate_required(&data)?;
+    validate_required(&data, year)?;
     if data.paid < data.premium {
         return Ok(None);
     }
@@ -856,6 +1047,40 @@ mod tests {
         }
         ensure_schema(&connection).unwrap();
         (directory, database, row_id)
+    }
+
+    #[test]
+    fn certificate_validates_dates_against_the_insurance_year() {
+        let (_dir, database, row) = receipt_database(None, Some("Test"), Some("Jan"), true);
+        let db = Connection::open(database).unwrap();
+        let mut data = snapshot(&db, row, 2026).unwrap();
+        validate_required(&data, 2026).unwrap();
+        for end in ["2026-02-30", "2027-01-01", "2025-12-31"] {
+            data.insurance_to = end.into();
+            assert!(validate_required(&data, 2026).is_err());
+        }
+        data.insurance_from = "2026-05-01".into();
+        data.insurance_to = "2026-04-30".into();
+        assert!(validate_required(&data, 2026).is_err());
+        assert!(validate_template_year(2099).is_err());
+    }
+
+    #[test]
+    fn two_page_drafts_do_not_issue_receipts() {
+        let (_dir, path, id) = receipt_database(None, Some("Testovací 123"), Some("Jan"), false);
+        let db = Connection::open(path).unwrap();
+        db.execute_batch("UPDATE Seznam SET PojištěníOd='2027-04-01', PojištěníDo='2027-12-31'; INSERT INTO Seznam SELECT * FROM Seznam; UPDATE Seznam SET EvČíslo=54, Jméno='Eva' WHERE rowid=43;").unwrap();
+        assert!(load_basis(&db, id, 2027).unwrap().certificate_ready);
+        assert!(validate_template_year(2027).is_err());
+        let bytes = draft_pdf(&db, &[id, 43]).unwrap();
+        let pdf = LoDocument::load_mem(&bytes).unwrap();
+        assert_eq!(pdf.get_pages().len(), 4);
+        assert!(list(&db, None, "").unwrap().is_empty());
+        if let Some(dir) = std::env::var_os("FED_PDF_QA_DIR") {
+            std::fs::write(std::path::PathBuf::from(dir).join("draft-batch.pdf"), bytes).unwrap();
+        }
+        db.execute_batch("UPDATE Seznam SET SkutÚhrada=0").unwrap();
+        assert!(draft_pdf(&db, &[id]).is_err());
     }
 
     #[test]

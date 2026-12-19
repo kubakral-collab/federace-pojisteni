@@ -774,7 +774,7 @@ fn definition(kind: &str) -> Result<(&'static str, &'static str), String> {
         )),
         "zo" => Ok((
             "Sestava ZO",
-            r#"SELECT "EvČíslo" AS "Evid. číslo", TRIM(COALESCE("Příjmení",'')||' '||COALESCE("Jméno",'')) AS "Příjmení a jméno", "RodnéČíslo" AS "Rod. číslo", "PojistnáČástka" AS "Částka", TRIM(COALESCE("Adresa",'')||', '||COALESCE("Město",'')) AS "Adresa trvalého bydliště", "RočPojistné" AS "Roč. pojistné", "Kategorie" AS "Kateg.", CASE WHEN UPPER(COALESCE("Kategorie",'')) LIKE '%Z%' THEN 'Ano' ELSE '' END AS "Ztráta", "Poznámka" FROM "Seznam" WHERE pojisteni_rok("PojištěníOd")=?1 AND (?3='' OR "ZO"=?3) ORDER BY "EvČíslo""#,
+            r#"SELECT "EvČíslo" AS "Evid. číslo", TRIM(COALESCE("Příjmení",'')||' '||COALESCE("Jméno",'')) AS "Příjmení a jméno", "RodnéČíslo" AS "Rod. číslo", "PojistnáČástka" AS "Částka", TRIM(COALESCE("Adresa",'')||', '||COALESCE("Město",'')) AS "Adresa trvalého bydliště", "RočPojistné" AS "Roč. pojistné", "Kategorie" AS "Kateg.", CASE WHEN UPPER(COALESCE("Kategorie",'')) LIKE '%Z%' THEN 'Ano' ELSE '' END AS "Ztráta", "Poznámka" FROM "Seznam" WHERE pojisteni_rok("PojištěníOd")=?1 AND (?3='' OR TRIM("ZO")=?3) ORDER BY "EvČíslo""#,
         )),
         "claims" => Ok((
             "Pojistné události / HVP",
@@ -790,7 +790,7 @@ fn definition(kind: &str) -> Result<(&'static str, &'static str), String> {
         )),
         "contacts" => Ok((
             "Kontaktní seznam",
-            r#"SELECT "EvČíslo" AS "Ev. číslo", "Příjmení", "Jméno", "e-mail" AS "E-mail", "Adresa", "Město", "PSČ", "ZO", "KódOC" AS "OC" FROM "Seznam" WHERE pojisteni_rok("PojištěníOd")=?1 AND (?2='' OR CAST("KódOC" AS TEXT)=?2) AND (?3='' OR "ZO"=?3)"#,
+            r#"SELECT "EvČíslo" AS "Ev. číslo", "Příjmení", "Jméno", "e-mail" AS "E-mail", "Adresa", "Město", "PSČ", "ZO", "KódOC" AS "OC" FROM "Seznam" WHERE pojisteni_rok("PojištěníOd")=?1 AND (?2='' OR CAST("KódOC" AS TEXT)=?2) AND (?3='' OR TRIM("ZO")=?3)"#,
         )),
         "duplicates" => Ok((
             "Kontrola duplicit",
@@ -806,6 +806,13 @@ fn definition(kind: &str) -> Result<(&'static str, &'static str), String> {
         )),
         _ => Err("Neznámý druh sestavy.".into()),
     }
+}
+
+pub fn organizations(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement =
+        connection.prepare(r#"SELECT DISTINCT TRIM("ZO") FROM "Seznam" WHERE TRIM("ZO") <> ''"#)?;
+    let rows = statement.query_map([], |row| row.get(0))?;
+    rows.collect()
 }
 
 pub fn normalize_insurer_period(

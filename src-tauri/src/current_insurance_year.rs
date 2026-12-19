@@ -19,18 +19,41 @@ impl CurrentInsuranceYear {
     pub fn initialize(
         connection: &mut Connection,
         _database_path: &Path,
-        _calendar_year: i32,
+        calendar_year: i32,
     ) -> Result<i32, String> {
         Self::seed_periods(connection).map_err(|_| "Pojistné období se nepodařilo načíst.")?;
         let active =
             Self::active(connection).map_err(|_| "Pojistné období se nepodařilo načíst.")?;
+        if Self::archive_due(connection, calendar_year).is_err() {
+            return Err("Předchozí pojistné období se nepodařilo archivovat.".into());
+        }
         Ok(active)
+    }
+
+    fn archive_due(db: &Connection, calendar_year: i32) -> rusqlite::Result<()> {
+        // Only a manually prepared successor allows closing a year.
+        const DUE: &str = "Stav='AKTIVNI' AND Rok < ?1 AND EXISTS (
+            SELECT 1 FROM PojistnaObdobi next WHERE next.Rok=PojistnaObdobi.Rok+1
+        )";
+        let due: bool = db.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM PojistnaObdobi WHERE {DUE})"),
+            [calendar_year],
+            |row| row.get(0),
+        )?;
+        if due {
+            db.execute(
+                &format!("UPDATE PojistnaObdobi SET Stav='UZAVRENO' WHERE {DUE}"),
+                [calendar_year],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn prepare(
         connection: &mut Connection,
         database_path: &Path,
         target_year: i32,
+        calendar_year: i32,
     ) -> Result<i32, String> {
         Self::seed_periods(connection).map_err(|_| "Pojistné období se nepodařilo načíst.")?;
         let source_year =
@@ -49,7 +72,7 @@ impl CurrentInsuranceYear {
             return Err("Lze připravit pouze bezprostředně následující pojistný rok.".into());
         }
         Self::backup(database_path, target_year)?;
-        Self::roll_forward(connection, source_year, target_year)
+        Self::roll_forward(connection, source_year, target_year, calendar_year)
             .map_err(|_| "Nové pojistné období se nepodařilo vytvořit.")?;
         Ok(target_year)
     }
@@ -108,6 +131,7 @@ impl CurrentInsuranceYear {
         connection: &mut Connection,
         source_year: i32,
         target_year: i32,
+        calendar_year: i32,
     ) -> rusqlite::Result<()> {
         let start = NaiveDate::from_ymd_opt(target_year, 1, 1).unwrap();
         let end = NaiveDate::from_ymd_opt(target_year, 12, 31).unwrap();
@@ -129,7 +153,7 @@ impl CurrentInsuranceYear {
                           AND COALESCE(source."PojisteniUkonceno",0)=1)
                  AND NOT EXISTS (
                      SELECT 1 FROM "sazby_pojistneho" rate
-                     WHERE rate."pojistna_castka" = source."RočPojistné"
+                     WHERE rate.pojistovna_id IS NULL AND rate."pojistna_castka" = source."RočPojistné"
                        AND rate."kategorie" = source."Kategorie"
                        AND rate."pojisteni_ztraty" = CASE WHEN source."Ztráta" <> 0 THEN 1 ELSE 0 END
                        AND rate."aktivni" = 1
@@ -157,7 +181,7 @@ impl CurrentInsuranceYear {
                    source."Identifikátor",
                    ?1, ?2, "RočPojistné",
                    (SELECT rate."rocni_pojistne" FROM "sazby_pojistneho" rate
-                    WHERE rate."pojistna_castka" = source."RočPojistné"
+                    WHERE rate.pojistovna_id IS NULL AND rate."pojistna_castka" = source."RočPojistné"
                       AND rate."kategorie" = source."Kategorie"
                       AND rate."pojisteni_ztraty" = CASE WHEN source."Ztráta" <> 0 THEN 1 ELSE 0 END
                       AND rate."aktivni" = 1
@@ -184,6 +208,7 @@ impl CurrentInsuranceYear {
                VALUES (?1, 'AKTIVNI')"#,
             [target_year],
         )?;
+        Self::archive_due(&transaction, calendar_year)?;
         transaction.commit()
     }
 }

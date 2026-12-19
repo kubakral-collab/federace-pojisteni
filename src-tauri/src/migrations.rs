@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const DB_SCHEMA_VERSION: i64 = 3;
+pub const DB_SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -343,6 +343,30 @@ fn insurer_overview_v3(transaction: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn insurer_rates_v4(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    crate::insurers::ensure_schema(tx)?;
+    if !columns(tx, "sazby_pojistneho")?
+        .iter()
+        .any(|c| c == "pojistovna_id")
+    {
+        tx.execute_batch("ALTER TABLE sazby_pojistneho ADD COLUMN pojistovna_id INTEGER REFERENCES CiselnikPojistoven(Id)")?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_sazby_pojistovna ON sazby_pojistneho(pojistovna_id)",
+    )
+}
+
+fn validate_v4(db: &Connection) -> Result<(), String> {
+    validate_v3(db)?;
+    validate_tables(
+        db,
+        &[
+            ("CiselnikPojistoven", &["Id", "Nazev", "Klic"]),
+            ("sazby_pojistneho", &["pojistovna_id"]),
+        ],
+    )
+}
+
 fn migrations() -> Vec<Migration> {
     vec![
         Migration {
@@ -362,6 +386,12 @@ fn migrations() -> Vec<Migration> {
             target: 3,
             name: "insurer-overview-settings-v3",
             apply: insurer_overview_v3,
+        },
+        Migration {
+            source: 3,
+            target: 4,
+            name: "insurer-rates-v4",
+            apply: insurer_rates_v4,
         },
     ]
 }
@@ -432,7 +462,7 @@ fn apply_chain(
             && migration.target == DB_SCHEMA_VERSION
             && registry.iter().any(|item| item.name == "baseline-v1")
         {
-            validate_v3(&transaction)
+            validate_v4(&transaction)
                 .map_err(|error| (current, migration.target, migration.name.into(), error))?;
         }
         transaction
@@ -496,6 +526,7 @@ pub fn migrate(
         1 => validate_v1(&connection),
         2 => validate_v2(&connection),
         3 => validate_v3(&connection),
+        4 => validate_v4(&connection),
         _ => Err("nepodporovaná verze databáze".into()),
     };
     validation.map_err(|cause| MigrationFailure {
@@ -764,6 +795,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(flag, 0);
+    }
+
+    #[test]
+    fn insurer_rates_upgrade_keeps_legacy_calculations_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rates.sqlite");
+        legacy(&db);
+        let mut c = Connection::open(&db).unwrap();
+        apply_chain(&mut c, &migrations(), 3).unwrap();
+        c.execute_batch("ALTER TABLE sazby_pojistneho DROP COLUMN pojistovna_id; DROP TABLE CiselnikPojistoven;").unwrap();
+        drop(c);
+        let outcome = migrate(&db, &dir.path().join("backups"), false).unwrap();
+        assert!(outcome.backup_path.unwrap().is_file());
+        let mut c = Connection::open(&db).unwrap();
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let original = tariffs::calculate(&c, "B", false, 200000, day, 12)
+            .unwrap()
+            .unwrap();
+        let mut rate = tariffs::TariffRateInput {
+            id: None,
+            insured_amount: 200000,
+            category: "B".into(),
+            loss_insurance: false,
+            annual_premium: 999,
+            valid_from: "2026-01-01".into(),
+            valid_to: None,
+            active: true,
+            note: None,
+        };
+        for name in ["A", "B"] {
+            crate::insurers::create(&mut c, name).unwrap();
+        }
+        let a = crate::insurers::tariff_owner(&c, "A").unwrap();
+        let b = crate::insurers::tariff_owner(&c, "B").unwrap();
+        assert!(tariffs::list(&c, a).unwrap().is_empty());
+        let id = tariffs::save_for(&c, a, rate.clone()).unwrap();
+        assert!(tariffs::save_for(&c, a, rate.clone()).is_err());
+        rate.id = Some(id);
+        rate.annual_premium = 888;
+        assert!(tariffs::save_for(&c, b, rate.clone()).is_err());
+        assert!(tariffs::save(&c, rate.clone()).is_err());
+        rate.id = None;
+        tariffs::save_for(&c, b, rate).unwrap();
+        assert_eq!(tariffs::list(&c, a).unwrap()[0].annual_premium, 999);
+        assert_eq!(tariffs::list(&c, b).unwrap()[0].annual_premium, 888);
+        assert_eq!(
+            tariffs::calculate(&c, "B", false, 200000, day, 12)
+                .unwrap()
+                .unwrap(),
+            original
+        );
     }
 
     #[test]

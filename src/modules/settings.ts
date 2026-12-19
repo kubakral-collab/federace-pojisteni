@@ -1,5 +1,5 @@
 export type SettingsModule = {
-  id: "font-size" | "tariffs" | "payments" | "email" | "receipts" | "updates" | "limits" | "organizations" | "users" | "database" | "backups";
+  id: "font-size" | "tariffs" | "payments" | "email" | "receipts" | "updates" | "insurers" | "diagnostics" | "backups";
   label: string;
   enabled: boolean;
 };
@@ -11,9 +11,7 @@ export const SETTINGS_MODULES: SettingsModule[] = [
   { id: "email", label: "E-mail (SMTP)", enabled: true },
   { id: "receipts", label: "Doklady o zaplacení", enabled: true },
   { id: "updates", label: "Aktualizace", enabled: true },
-  { id: "limits", label: "Limity pojištění", enabled: false },
-  { id: "organizations", label: "Organizace", enabled: false },
-  { id: "users", label: "Uživatelé", enabled: false },
-  { id: "database", label: "Databáze", enabled: false },
-  { id: "backups", label: "Zálohy", enabled: true },
+  { id: "insurers", label: "Pojišťovny", enabled: true },
+  { id: "diagnostics", label: "Diagnostika", enabled: true },
+  { id: "backups", label: "Správa záloh", enabled: true },
 ];

@@ -1,4 +1,4 @@
-import { insurerPeriodEnd } from "./ui/insurerPeriod";
+import { insurerPeriodEnd, pragueDate } from "./ui/insurerPeriod";
 import { FormEvent, useEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -38,6 +38,7 @@ import {
 } from "lucide-react";
 import "./App.css";
 import { SETTINGS_MODULES } from "./modules/settings";
+import { InsurerSettings } from "./ui/InsurerSettings";
 import { FONT_SCALE_OPTIONS, readFontScale, saveFontScale, type FontScale } from "./ui/fontScale";
 import { confirmWhatsNewVersion, readLastSeenWhatsNewVersion, shouldShowWhatsNew, whatsNewForVersion, type WhatsNewEntry } from "./ui/whatsNew";
 
@@ -332,7 +333,7 @@ function emptyClaimForm(rowId: number): ClaimForm {
     note: "",
     additionalInformation: "",
     closedOn: "",
-    handledBy: "MAXIMA pojišťovna, a.s.",
+    handledBy: "",
     reportPosition: "",
   };
 }
@@ -804,16 +805,12 @@ function Shell({ active, user, onNavigate, onLogout, updater, backupBusy, onCrea
     { screen: "Seznam", label: "Seznam pojištěnců", icon: <Users /> },
     { screen: "Přidat platbu", label: "Přidat platbu", icon: <CreditCard /> },
     { screen: "Doklady o zaplacení", label: "Doklady o zaplacení", icon: <FileText /> },
-    { screen: "Příkaz k úhradě", label: "Příkazy k úhradě", icon: <FileText /> },
     { screen: "Pojistné události", label: "Pojistné události", icon: <TriangleAlert /> },
     { screen: "Přehled pro pojišťovnu", label: "Přehled pro pojišťovnu", icon: <LayoutDashboard /> },
     { screen: "Sestavy a exporty", label: "Sestavy a exporty", icon: <FileText /> },
-    { screen: "Faktury a dávky", label: "Faktury a dávky", icon: <CreditCard /> },
     { screen: "Import členů", label: "Import členů", icon: <Upload /> },
-    { screen: "Diagnostika", label: "Diagnostika", icon: <Settings /> },
     { screen: "Archiv", label: "Archiv", icon: <Archive /> },
     { screen: "Nastavení", label: "Nastavení", icon: <Settings /> },
-    { screen: "Správa záloh", label: "Správa záloh", icon: <FolderArchive /> },
     { screen: "O programu", label: "O programu", icon: <Info /> },
   ];
   return (
@@ -834,7 +831,6 @@ function Shell({ active, user, onNavigate, onLogout, updater, backupBusy, onCrea
             <div className="file-menu-popover">
               <button onClick={() => { setFileMenuOpen(false); onCreateBackup(); }}><HardDriveDownload /> Vytvořit zálohu…</button>
               <button onClick={() => { setFileMenuOpen(false); onRestoreBackup(); }}><Upload /> Obnovit ze zálohy…</button>
-              <button onClick={() => { setFileMenuOpen(false); onNavigate("Správa záloh"); }}><FolderArchive /> Správa záloh</button>
             </div>
           )}
         </div>
@@ -1005,6 +1001,23 @@ export default function App() {
   const [tariffRates, setTariffRates] = useState<TariffRate[]>([]);
   const [tariffForm, setTariffForm] = useState<TariffRateInput | null>(null);
   const [tariffsLoading, setTariffsLoading] = useState(false);
+  const [insurerNames, setInsurerNames] = useState<string[] | null>(null);
+  const [tariffInsurer, setTariffInsurer] = useState<string | null>(null);
+  const needsInsurers = screen === "Nová pojistná událost" ||
+    (screen === "Nastavení" && settingsSection === "tariffs");
+
+  useEffect(() => {
+    if (!needsInsurers) return;
+    let active = true;
+    setInsurerNames(null);
+    void invoke<string[]>("list_insurers").then(names => {
+      if (active) setInsurerNames(names.sort(new Intl.Collator("cs").compare));
+    }).catch(message => {
+      if (active) { setInsurerNames([]); setError(String(message)); }
+    });
+    return () => { active = false; };
+  }, [needsInsurers]);
+
   const [paymentSettings, setPaymentSettings] = useState<PaymentSettings | null>(null);
   const [emailSettings, setEmailSettings] = useState<EmailSettings | null>(null);
   const [receiptSettings, setReceiptSettings] = useState<ReceiptSettings | null>(null);
@@ -1044,6 +1057,7 @@ export default function App() {
   const [insurerFromDate, setInsurerFromDate] = useState("");
   const [insurerOverview, setInsurerOverview] = useState<InsurerOverview | null>(null);
   const [insurerLoading, setInsurerLoading] = useState(false);
+  const [reportOrganizations, setReportOrganizations] = useState<string[]>([]);
   const [reportFilter, setReportFilter] = useState<OperationalReportFilter>({ kind: "insurer", year: new Date().getFullYear(), organizationCode: "", organization: "", dateFrom: "", dateTo: "",search:"" });
   const [operationalReport, setOperationalReport] = useState<OperationalReport | null>(null);
   const [legacyReportHistory,setLegacyReportHistory]=useState<LegacyReportHistory[]>([]);
@@ -1276,10 +1290,33 @@ export default function App() {
 
   useEffect(() => {
     if (!user || preview) return;
-    invoke<number[]>("list_working_insurance_years").then((years) => {
-      setWorkingYears(years);
-      setWorkingYear((current) => current && years.includes(current) ? current : years[years.length - 1] ?? null);
-    }).catch((message) => setError(String(message)));
+    let disposed = false;
+    let lastYear = "";
+    let loading = false;
+    async function refreshYears() {
+      const year = pragueDate().slice(0, 4);
+      if (loading || lastYear === year) return;
+      loading = true;
+      try {
+        const years = await invoke<number[]>("list_working_insurance_years");
+        if (disposed) return;
+        lastYear = year;
+        setWorkingYears(years);
+        setWorkingYear(current => current && years.includes(current) ? current : years[years.length - 1] ?? null);
+      } catch (message) {
+        if (!disposed) setError(String(message));
+      } finally {
+        loading = false;
+      }
+    }
+    void refreshYears();
+    const timer = window.setInterval(refreshYears, 30_000);
+    window.addEventListener("focus", refreshYears);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refreshYears);
+    };
   }, [user]);
 
   useEffect(() => {
@@ -1291,6 +1328,7 @@ export default function App() {
   }, [user, startupStatus]);
 
   useEffect(() => {
+    setBatchCertificateResult(null);
     if (!workingYear) return;
     setReportFilter((current)=>({...current,year:workingYear}));
     setOrganizationPaymentForm((current)=>({...current,year:workingYear}));
@@ -1318,6 +1356,20 @@ export default function App() {
     if (screen === "Pojistné události" && !preview) void loadClaimsOverview();
     if (screen === "Sestavy a exporty" && !preview) void loadLegacyReportHistory();
   }, [screen, workingYear]);
+
+  useEffect(() => {
+    if (screen !== "Sestavy a exporty" || preview) return;
+    let active = true;
+    void invoke<string[]>("list_report_organizations")
+      .then((names) => {
+        if (!active) return;
+        setReportOrganizations(names.sort(new Intl.Collator("cs", { numeric: true }).compare));
+        setReportFilter(current => current.organization && !names.includes(current.organization)
+          ? { ...current, organization: "" } : current);
+      })
+      .catch(message => { if (active) setError(String(message)); });
+    return () => { active = false; };
+  }, [screen, preview]);
 
   useEffect(() => {
     if (screen !== "Nový člen") return;
@@ -1547,6 +1599,9 @@ export default function App() {
   }
 
   function openAgendaClaim(member: Member) {
+    setClaimInsuranceMember(null);
+    setError("");
+    setNotice("");
     setSelectedMember(member);
     setReturnToMember(false);
     setCreatedClaimId(null);
@@ -1699,6 +1754,11 @@ export default function App() {
     setSaving(true);
     setError("");
     try {
+      if (insuranceYear(member) === "2027") {
+        const path = await invoke<string | null>("export_certificate_draft", {rowId: member.rowId, filter: null});
+        if (path) setNotice(`Návrh byl uložen do ${path}. Doklad nebyl vystaven.`);
+        return;
+      }
       const id = await invoke<number | null>("create_receipt", { rowId: member.rowId });
       await loadMemberReceiptData(member);
       setNotice(id ? "Doklad je připraven." : "Doklad lze vytvořit až po úplné úhradě pojistného.");
@@ -1727,12 +1787,19 @@ export default function App() {
     setError("");
     setNotice("");
     try {
-      const result = await invoke<BatchCertificateResult>("create_certificate_batch", { filter: {
+      setBatchCertificateResult(null);
+      const filter = {
         insuranceYear: workingYear,
         paidFrom: optional(batchCertificateFilter.paidFrom),
         organizationCode: optional(batchCertificateFilter.organizationCode),
         organization: optional(batchCertificateFilter.organization),
-      } });
+      };
+      if (workingYear === 2027) {
+        const path = await invoke<string | null>("export_certificate_draft", {rowId:null, filter});
+        if (path) setNotice(`Návrhy byly uloženy do ${path}. Doklady nebyly vystaveny.`);
+        return;
+      }
+      const result = await invoke<BatchCertificateResult>("create_certificate_batch", {filter});
       setBatchCertificateResult(result);
       await loadReceipts(undefined, "");
       setNotice(`Dávka dokončena: ${result.created} nových, ${result.existing} již existujících, ${result.skipped} přeskočených.`);
@@ -1776,7 +1843,6 @@ export default function App() {
   async function loadInvoices(){setFinanceBusy(true);setError("");try{setInvoices(await invoke<Invoice[]>("list_invoices"));}catch(message){setError(String(message));}finally{setFinanceBusy(false);}}
   async function saveInvoice(){setFinanceBusy(true);setError("");try{await invoke("create_invoice",{invoice:{...invoiceForm,amount:Number(invoiceForm.amount),constantSymbol:optional(invoiceForm.constantSymbol),specificSymbol:optional(invoiceForm.specificSymbol),note:optional(invoiceForm.note)}});setInvoiceForm({...invoiceForm,supplier:"",variableSymbol:"",amount:"",note:""});await loadInvoices();setNotice("Faktura byla založena.");}catch(message){setError(String(message));}finally{setFinanceBusy(false);}}
   async function exportPaymentBatch(){setFinanceBusy(true);setError("");try{const path=await invoke<string|null>("export_payment_batch");if(path){await loadInvoices();setNotice(`Platební dávka byla uložena do ${path}.`);}}catch(message){setError(String(message));}finally{setFinanceBusy(false);}}
-  async function exportMemberDocument(member:Member,kind:"application"|"voucher"|"envelope"|"label"){setError("");try{const path=await invoke<string|null>("export_member_document",{rowId:member.rowId,kind});if(path)setNotice(`Dokument byl uložen do ${path}.`);}catch(message){setError(String(message));}}
   async function exportClaimDocument(id:number){setError("");try{const path=await invoke<string|null>("export_claim_document",{id});if(path)setNotice(`Hlášení pojistné události bylo uloženo do ${path}.`);}catch(message){setError(String(message));}}
   async function chooseMemberImport(){setImportBusy(true);setError("");try{setImportPreview(await invoke<ImportPreview|null>("choose_member_import"));}catch(message){setError(String(message));}finally{setImportBusy(false);}}
   async function executeMemberImport(){if(!importPreview||importPreview.errors.length)return;setImportBusy(true);setError("");try{const result=await invoke<{inserted:number;skippedDuplicates:number}>("execute_member_import",{source:importPreview.path});setNotice(`Import dokončen: ${result.inserted} vloženo, ${result.skippedDuplicates} duplicit přeskočeno.`);setImportPreview(null);}catch(message){setError(String(message));}finally{setImportBusy(false);}}
@@ -1966,14 +2032,26 @@ export default function App() {
     try { await invoke("save_receipt_settings", { settings: receiptSettings }); setNotice("Nastavení dokladů bylo uloženo."); } catch (message) { setError(String(message)); } finally { setSaving(false); }
   }
 
-  async function openTariffSettings() {
+  function openTariffSettings() {
     setSettingsSection("tariffs");
     setTariffForm(null);
+    setTariffInsurer(null);
+    setTariffRates([]);
+    setError("");
+    setNotice("");
+  }
+
+  async function selectTariffInsurer(insurer: string) {
+    setTariffInsurer(insurer);
+    setTariffForm(null);
+    setTariffRates([]);
     setTariffsLoading(true);
     setError("");
+    setNotice("");
     try {
-      setTariffRates(await invoke<TariffRate[]>("list_tariff_rates"));
+      setTariffRates(await invoke<TariffRate[]>("list_tariff_rates", { insurer }));
     } catch (message) {
+      setTariffInsurer(null);
       setError(String(message));
     } finally {
       setTariffsLoading(false);
@@ -1981,12 +2059,12 @@ export default function App() {
   }
 
   async function saveTariffRate() {
-    if (!tariffForm) return;
+    if (!tariffForm || tariffInsurer === null) return;
     setTariffsLoading(true);
     setError("");
     try {
-      await invoke<number>("save_tariff_rate", { rate: tariffForm });
-      setTariffRates(await invoke<TariffRate[]>("list_tariff_rates"));
+      await invoke<number>("save_tariff_rate", { insurer: tariffInsurer, rate: tariffForm });
+      setTariffRates(await invoke<TariffRate[]>("list_tariff_rates", { insurer: tariffInsurer }));
       setTariffForm(null);
       setNotice("Sazba pojistného byla uložena.");
     } catch (message) {
@@ -1997,13 +2075,14 @@ export default function App() {
   }
 
   async function toggleTariffRate(rate: TariffRate) {
+    if (tariffInsurer === null) return;
     setTariffsLoading(true);
     setError("");
     try {
       await invoke<number>("save_tariff_rate", {
-        rate: { ...rate, active: !rate.active },
+        insurer: tariffInsurer, rate: { ...rate, active: !rate.active },
       });
-      setTariffRates(await invoke<TariffRate[]>("list_tariff_rates"));
+      setTariffRates(await invoke<TariffRate[]>("list_tariff_rates", { insurer: tariffInsurer }));
     } catch (message) {
       setError(String(message));
     } finally {
@@ -2169,7 +2248,9 @@ export default function App() {
       const year = await invoke<number>("prepare_next_insurance_year");
       const years = await invoke<number[]>("list_working_insurance_years");
       setWorkingYears(years); setWorkingYear(year);
-      setNotice(`Pojistný rok ${year} byl připraven. Předchozí rok zůstává otevřený.`);
+      setNotice(years.includes(year - 1)
+        ? `Pojistný rok ${year} byl připraven. Rok ${year - 1} se přesune do archivu 1. 1. ${year}.`
+        : `Pojistný rok ${year} byl založen. Rok ${year - 1} najdete v archivu.`);
       setYearCreationTarget(null);
       setDashboard(await invoke<DashboardInfo>("get_dashboard", { insuranceYear: year }));
     } catch (message) { setError(String(message)); }
@@ -2354,6 +2435,9 @@ export default function App() {
 
   async function openArchivedMemberClaims(member: Member) {
     setError("");
+    setAgendaMembers([]);
+    setClaimStatusFilter("");
+    setClaimOcFilter("");
     setAgendaSearch(member.insured);
     setClaimYearFilter(String(archiveYear ?? insuranceYear(member)));
     setScreen("Pojistné události");
@@ -2523,7 +2607,7 @@ export default function App() {
           {error && <div className="message error">{error}</div>}
           {notice && <div className="message success">{notice}</div>}
           <section className="agenda-workspace"><header className="member-payments-header"><div><small>Kontext celé aplikace</small><h2>Aktivní pojistný rok</h2></div>{role==="Správce"&&<button className="primary" disabled={saving || workingYears.length===0} onClick={()=>setYearCreationTarget((workingYears[workingYears.length-1] ?? dashboard?.activeInsuranceYear ?? new Date().getFullYear())+1)}>Založit nový pojistný rok</button>}</header><label>Aktivní pojistný rok<select value={workingYear ?? ""} onChange={(event)=>setWorkingYear(Number(event.target.value))}>{workingYears.map(year=><option key={year} value={year}>{year}</option>)}</select></label><p>Zvolený rok zůstává kontextem při přechodu mezi moduly. Přepnutí samo nemění ani nepřevádí data.</p></section>
-          {yearCreationTarget&&<div className="update-dialog-backdrop year-creation-dialog-backdrop" role="presentation"><section className="update-dialog year-creation-dialog" role="dialog" aria-modal="true" aria-labelledby="new-year-title"><small>Hromadná databázová operace</small><h2 id="new-year-title">Založit pojistný rok {yearCreationTarget}?</h2><p>Odpovídající pojištěnci budou převedeni z roku {yearCreationTarget-1}. Původní rok, jeho platby a historické záznamy zůstanou zachované. Před převodem vznikne ověřená záloha.</p><footer className="form-actions"><button disabled={saving} onClick={()=>setYearCreationTarget(null)}>Zrušit</button><button className="primary" disabled={saving} onClick={()=>void prepareNextInsuranceYear()}>Založit pojistný rok</button></footer></section></div>}
+          {yearCreationTarget&&<div className="update-dialog-backdrop year-creation-dialog-backdrop" role="presentation"><section className="update-dialog year-creation-dialog" role="dialog" aria-modal="true" aria-labelledby="new-year-title"><small>Hromadná databázová operace</small><h2 id="new-year-title">Založit pojistný rok {yearCreationTarget}?</h2><p>Odpovídající pojištěnci budou převedeni z roku {yearCreationTarget-1}. Původní rok, jeho platby a historické záznamy zůstanou zachované. Před převodem vznikne ověřená záloha. Rok {yearCreationTarget-1} se přesune do archivu {Number(pragueDate().slice(0,4)) >= yearCreationTarget ? "po úspěšném převodu" : `1. 1. ${yearCreationTarget}`}. Pojistné události půjde dál upravovat.</p><footer className="form-actions"><button disabled={saving} onClick={()=>setYearCreationTarget(null)}>Zrušit</button><button className="primary" disabled={saving} onClick={()=>void prepareNextInsuranceYear()}>Založit pojistný rok</button></footer></section></div>}
           <section className="dashboard-grid">
             <article><Archive /><small>Aktivní pojistný rok</small><strong>{workingYear ?? dashboard?.activeInsuranceYear ?? "—"}</strong></article>
             <article><Users /><small>Počet pojištěnců</small><strong>{dashboard ? new Intl.NumberFormat("cs-CZ").format(dashboard.memberCount) : "—"}</strong></article>
@@ -2662,7 +2746,7 @@ export default function App() {
     );
   }
 
-  if(screen==="Diagnostika")return <Shell {...shellUpdater} active="Diagnostika" user={user} onNavigate={navigate} onLogout={leaveToLogin}><div className="page"><header className="page-header"><div><small>Servis</small><h1>Diagnostika aplikace</h1></div><button onClick={()=>void loadDiagnostics()}><Settings/> Obnovit kontrolu</button></header>{error&&<div className="message error">{error}</div>}{diagnostics&&<><div className={`message ${diagnostics.integrity==="ok"?"success":"error"}`}>Integrita databáze: {diagnostics.integrity}</div><section className="stats-grid"><article><span>Verze aplikace</span><strong>{diagnostics.applicationVersion}</strong></article><article><span>Aktivní rok</span><strong>{diagnostics.activeYear}</strong></article><article><span>Členové</span><strong>{diagnostics.members}</strong></article><article><span>Události</span><strong>{diagnostics.claims}</strong></article><article><span>Doklady</span><strong>{diagnostics.receipts}</strong></article><article><span>Faktury</span><strong>{diagnostics.invoices}</strong></article><article><span>Zálohy</span><strong>{diagnostics.backups}</strong></article></section><section className="agenda-workspace"><h2>Databázový soubor</h2><code>{diagnostics.databasePath}</code><p>Diagnostika je pouze pro čtení; nenahrazuje ani nespouští původní Access makra a klávesové sekvence.</p></section></>}</div></Shell>;
+  if(screen==="Diagnostika")return <Shell {...shellUpdater} active="Nastavení" user={user} onNavigate={navigate} onLogout={leaveToLogin}><div className="page"><header className="page-header"><div><small>Nastavení</small><h1>Diagnostika aplikace</h1></div><div className="detail-actions"><button onClick={() => navigate("Nastavení")}><ArrowLeft /> Zpět na nastavení</button><button onClick={()=>void loadDiagnostics()}><Settings/> Obnovit kontrolu</button></div></header>{error&&<div className="message error">{error}</div>}{diagnostics&&<><div className={`message ${diagnostics.integrity==="ok"?"success":"error"}`}>Integrita databáze: {diagnostics.integrity}</div><section className="stats-grid"><article><span>Verze aplikace</span><strong>{diagnostics.applicationVersion}</strong></article><article><span>Aktivní rok</span><strong>{diagnostics.activeYear}</strong></article><article><span>Členové</span><strong>{diagnostics.members}</strong></article><article><span>Události</span><strong>{diagnostics.claims}</strong></article><article><span>Doklady</span><strong>{diagnostics.receipts}</strong></article><article><span>Faktury</span><strong>{diagnostics.invoices}</strong></article><article><span>Zálohy</span><strong>{diagnostics.backups}</strong></article></section><section className="agenda-workspace"><h2>Databázový soubor</h2><code>{diagnostics.databasePath}</code><p>Diagnostika je pouze pro čtení; nenahrazuje ani nespouští původní Access makra a klávesové sekvence.</p></section></>}</div></Shell>;
 
   if(screen==="Import členů")return <Shell {...shellUpdater} active="Import členů" user={user} onNavigate={navigate} onLogout={leaveToLogin}><div className="page"><header className="page-header"><div><small>Data</small><h1>Validovaný import členů</h1></div><button className="primary" disabled={importBusy} onClick={()=>void chooseMemberImport()}><Upload/> Vybrat CSV</button></header>{error&&<div className="message error">{error}</div>}{notice&&<div className="message success">{notice}</div>}<section className="agenda-workspace"><p>Import používá CSV UTF‑8 se záhlavím. Povinné sloupce: Jméno, Příjmení, Rodné číslo, Evidenční číslo, Pojištění od, Pojištění do, Kategorie, Pojistná částka a Pojistné. Před zápisem vznikne záloha; duplicitní rodné nebo evidenční číslo ve stejném roce se přeskočí.</p>{importPreview&&<><div className="payment-summary-cards"><div><span>Řádků</span><strong>{importPreview.total}</strong></div><div><span>Platných</span><strong>{importPreview.valid}</strong></div><div><span>Duplicity</span><strong>{importPreview.skippedDuplicates}</strong></div><div><span>Chyby</span><strong>{importPreview.errors.length}</strong></div></div>{importPreview.errors.length>0&&<div className="message error"><ul>{importPreview.errors.map(e=><li key={e}>{e}</li>)}</ul></div>}<div className="claims-table"><table><thead><tr><th>Ev. číslo</th><th>Člen</th><th>Rodné číslo</th><th>Pojištění od</th><th>ZO</th></tr></thead><tbody>{importPreview.sample.map((r,i)=><tr key={i}>{r.map((v,j)=><td key={j}>{v}</td>)}</tr>)}</tbody></table></div><button className="primary" disabled={importBusy||!!importPreview.errors.length||!importPreview.valid} onClick={()=>void executeMemberImport()}><Plus/> Provést import v transakci</button></>}</section></div></Shell>;
 
@@ -2691,7 +2775,15 @@ export default function App() {
             <label>Druh sestavy<select value={reportFilter.kind} onChange={(event)=>setReportFilter({...reportFilter,kind:event.target.value})}>{reportKinds.map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
             <label>Pojistný rok<input type="number" min="1900" max="2999" value={reportFilter.year} onChange={(event)=>setReportFilter({...reportFilter,year:Number(event.target.value)})}/></label>
             <label>Kód OC<select value={reportFilter.organizationCode} onChange={(event)=>setReportFilter({...reportFilter,organizationCode:event.target.value})}><option value="">Všechny</option><option value="1">OC 1</option><option value="2">OC 2</option></select></label>
-            <label>Základní organizace<input value={reportFilter.organization} onChange={(event)=>setReportFilter({...reportFilter,organization:event.target.value})}/></label>
+            <label>Základní organizace
+              <select value={reportFilter.organization} onChange={(event) => {
+                setReportFilter({ ...reportFilter, organization: event.target.value });
+                setOperationalReport(null);
+              }}>
+                <option value="">Všechny</option>
+                {reportOrganizations.map(name => <option key={name} value={name}>{name}</option>)}
+              </select>
+            </label>
             <label>Datum od<input type="date" value={reportFilter.dateFrom} onChange={(event)=>{ const dateFrom=event.target.value; setReportFilter({...reportFilter,dateFrom,...(reportFilter.kind === "insurer" && dateFrom ? {year:Number(dateFrom.slice(0,4)),dateTo:insurerPeriodEnd(dateFrom)} : {})}); if(reportFilter.kind === "insurer") setOperationalReport(null); }}/></label>
             <label>Datum do<input type="date" value={reportFilter.kind === "insurer" ? insurerPeriodEnd(reportFilter.dateFrom || `${reportFilter.year}-01-01`) : reportFilter.dateTo} disabled={reportFilter.kind === "insurer"} onChange={(event)=>setReportFilter({...reportFilter,dateTo:event.target.value})}/></label>
             <label>Člen / ev. číslo / rodné číslo<input value={reportFilter.search} onChange={(event)=>setReportFilter({...reportFilter,search:event.target.value})}/></label>
@@ -2712,7 +2804,7 @@ export default function App() {
         {unsavedLeave && <div className="update-dialog-backdrop" role="presentation"><section className="update-dialog" role="dialog" aria-modal="true" aria-labelledby="unsaved-claim-title"><small>Ochrana rozpracovaných dat</small><h2 id="unsaved-claim-title">MÁTE NEULOŽENÉ ZMĚNY</h2><p>Provedli jste změny, které ještě nejsou uložené. Co chcete udělat?</p><footer className="form-actions"><button onClick={() => setUnsavedLeave(null)}>Zůstat a pokračovat</button><button className="primary" disabled={claimsLoading} onClick={async () => { const request=unsavedLeave;if(await request.save()){setUnsavedLeave(null);request.leave();} }}>Uložit a odejít</button><button className="danger" disabled={claimsLoading} onClick={() => { const request=unsavedLeave;setUnsavedLeave(null);request.leave(); }}>Odejít bez uložení</button></footer></section></div>}
         <div className="page claim-page">
           <header className="page-header">
-            <div><small>Pojistné události</small><h1>Nová pojistná událost</h1></div>
+            <div><small>Pojistné události</small><h1>{editingClaimId ? "Upravit pojistnou událost" : "Nová pojistná událost"}</h1></div>
           </header>
           {error && <div className="message error">{error}</div>}
           {notice && <div className="message success">{notice}</div>}
@@ -2750,7 +2842,15 @@ export default function App() {
                 <label className="wide">Popis události<textarea value={claimForm.description} onChange={(event) => updateClaim("description", event.target.value)} /></label>
                 <label className="wide">Poznámky<textarea value={claimForm.note} onChange={(event) => updateClaim("note", event.target.value)} /></label>
                 <label className="wide">Doplňky a informace<textarea value={claimForm.additionalInformation} onChange={(event) => updateClaim("additionalInformation", event.target.value)} /></label>
-                <label>Řeší makléř s pojišťovnou<input value={claimForm.handledBy} onChange={(event) => updateClaim("handledBy", event.target.value)} /></label>
+                <label>Řeší pojišťovna
+                  <select value={claimForm.handledBy} disabled={!insurerNames} onChange={event => updateClaim("handledBy", event.target.value)}>
+                    <option value="">{!insurerNames ? "Načítám…" : "Vyberte pojišťovnu"}</option>
+                    {claimFormBaseline?.handledBy && !insurerNames?.includes(claimFormBaseline.handledBy) &&
+                      <option value={claimFormBaseline.handledBy}>{claimFormBaseline.handledBy} (původní údaj)</option>}
+                    {insurerNames?.map(name => <option key={name} value={name}>{name}</option>)}
+                  </select>
+                  {insurerNames?.length === 0 && <small>Pojišťovny lze založit v Nastavení → Pojišťovny.</small>}
+                </label>
                 <label>Poloha v sestavě<input value={claimForm.reportPosition} onChange={(event) => updateClaim("reportPosition", event.target.value)} /></label>
                 <footer className="form-actions wide">
                   <button className="action-claim" disabled={claimsLoading} onClick={saveClaim}><Plus /> Uložit pojistnou událost</button>
@@ -2835,6 +2935,13 @@ export default function App() {
   }
 
   if (screen === "Nastavení") {
+    if (settingsSection === "insurers") {
+      return (
+        <Shell {...shellUpdater} active="Nastavení" user={user} onNavigate={navigate} onLogout={leaveToLogin}>
+          <InsurerSettings canCreate={role === "Správce"} onBack={() => setSettingsSection(null)} />
+        </Shell>
+      );
+    }
     if (settingsSection === "font-size") {
       return (
         <Shell {...shellUpdater} active="Nastavení" user={user} onNavigate={navigate} onLogout={leaveToLogin}>
@@ -2968,11 +3075,31 @@ export default function App() {
               <div><small>Nastavení</small><h1>Sazby pojistného</h1></div>
               <div className="detail-actions">
                 <button onClick={() => { setSettingsSection(null); setTariffForm(null); }}><ArrowLeft /> Zpět na nastavení</button>
-                {role === "Správce" && <button className="primary" onClick={() => setTariffForm(emptyTariffRate())}>Přidat novou sazbu</button>}
+
               </div>
             </header>
             {error && <div className="message error">{error}</div>}
             {notice && <div className="message success">{notice}</div>}
+            <section className="tariff-form">
+              <div className="tariff-form-grid">
+                <label className="wide">Pojišťovna
+                  <select value={tariffInsurer === null ? "" : tariffInsurer === "" ? "legacy" : "name:" + tariffInsurer}
+                    disabled={tariffsLoading || !!tariffForm}
+                    onChange={event => void selectTariffInsurer(event.target.value === "legacy" ? "" : event.target.value.slice(5))}>
+                    <option value="" disabled>Vyberte pojišťovnu</option>
+                    <option value="legacy">Dosavadní sazby</option>
+                    {insurerNames?.map(name => <option key={name} value={"name:" + name}>{name}</option>)}
+                  </select>
+                </label>
+                {insurerNames?.length === 0 && <small className="wide">Pojišťovny lze založit v Nastavení → Pojišťovny.</small>}
+                {tariffInsurer !== null && <small className="wide">{tariffInsurer === ""
+                  ? "Tyto sazby se používají pro výpočet pojistného členů."
+                  : "Sazby této pojišťovny nemění pojistné stávajících členů."}</small>}
+              </div>
+              {tariffInsurer !== null && !tariffForm && role === "Správce" && <footer className="form-actions">
+                <button className="primary" disabled={tariffsLoading} onClick={() => setTariffForm(emptyTariffRate())}><Plus /> Přidat novou sazbu</button>
+              </footer>}
+            </section>
             {tariffForm && (
               <section className="tariff-form">
                 <header><div><small>Sazba pojistného</small><h2>{tariffForm.id ? "Upravit sazbu" : "Nová sazba"}</h2></div></header>
@@ -3012,7 +3139,7 @@ export default function App() {
                 </footer>
               </section>
             )}
-            <section className="tariff-table">
+            {tariffInsurer !== null && <section className="tariff-table">
               <table>
                 <thead><tr>
                   <th>Pojistná částka</th><th>Kategorie</th><th>Pojištění ztráty</th>
@@ -3029,17 +3156,18 @@ export default function App() {
                       <td>{display(rate.note)}</td>
                       <td className="tariff-actions">
                         {role === "Správce" && <>
-                          <button onClick={() => setTariffForm({ ...rate })}>Upravit</button>
-                          <button onClick={() => setTariffForm({ ...rate, validTo: rate.validTo ?? "" })}>Ukončit platnost</button>
-                          <button onClick={() => toggleTariffRate(rate)}>{rate.active ? "Deaktivovat" : "Aktivovat"}</button>
+                          <button disabled={tariffsLoading || !!tariffForm} onClick={() => setTariffForm({ ...rate })}>Upravit</button>
+                          <button disabled={tariffsLoading || !!tariffForm} onClick={() => setTariffForm({ ...rate, validTo: rate.validTo ?? "" })}>Ukončit platnost</button>
+                          <button disabled={tariffsLoading || !!tariffForm} onClick={() => toggleTariffRate(rate)}>{rate.active ? "Deaktivovat" : "Aktivovat"}</button>
                         </>}
                       </td>
                     </tr>
                   ))}
+                  {!tariffsLoading && tariffRates.length === 0 && <tr><td colSpan={9} className="empty-row">Zatím nejsou evidovány žádné sazby.</td></tr>}
                   {tariffsLoading && <tr><td colSpan={9} className="empty-row">Načítám sazby…</td></tr>}
                 </tbody>
               </table>
-            </section>
+            </section>}
           </div>
         </Shell>
       );
@@ -3048,15 +3176,14 @@ export default function App() {
       <Shell {...shellUpdater} active="Nastavení" user={user} onNavigate={navigate} onLogout={leaveToLogin}>
         <div className="page">
           <header className="page-header"><div><small>Modul</small><h1>Nastavení</h1></div></header>
-          <p className="page-intro">Možnosti nastavení budou dostupné v některé z dalších verzí.</p>
           <section className="settings-grid">
             {SETTINGS_MODULES.map((module) => (
               <article
                 key={module.id}
                 className={module.enabled ? "enabled" : ""}
-                onClick={module.id === "font-size" ? () => setSettingsSection("font-size") : module.id === "tariffs" ? openTariffSettings : module.id === "payments" ? openPaymentSettings : module.id === "email" ? openEmailSettings : module.id === "receipts" ? openReceiptSettings : module.id === "updates" ? () => setSettingsSection("updates") : module.id === "backups" ? () => navigate("Správa záloh") : undefined}
+                onClick={module.id === "font-size" || module.id === "insurers" ? () => setSettingsSection(module.id) : module.id === "tariffs" ? openTariffSettings : module.id === "payments" ? openPaymentSettings : module.id === "email" ? openEmailSettings : module.id === "receipts" ? openReceiptSettings : module.id === "updates" ? () => setSettingsSection("updates") : module.id === "diagnostics" ? () => navigate("Diagnostika") : module.id === "backups" ? () => navigate("Správa záloh") : undefined}
               >
-                {module.id === "payments" ? <CreditCard /> : <Settings />}<strong>{module.label}</strong>
+                {module.id === "payments" ? <CreditCard /> : module.id === "backups" ? <FolderArchive /> : module.id === "insurers" ? <ShieldCheck /> : <Settings />}<strong>{module.label}</strong>
                 <small>{module.enabled ? "Otevřít nastavení" : "Připravujeme"}</small>
               </article>
             ))}
@@ -3108,11 +3235,12 @@ export default function App() {
 
   if (screen === "Správa záloh") {
     return (
-      <Shell {...shellUpdater} active="Správa záloh" user={user} onNavigate={navigate} onLogout={leaveToLogin}>
+      <Shell {...shellUpdater} active="Nastavení" user={user} onNavigate={navigate} onLogout={leaveToLogin}>
         <div className="page backup-management-page">
           <header className="page-header">
-            <div><small>Soubor</small><h1>Správa záloh</h1></div>
+            <div><small>Nastavení</small><h1>Správa záloh</h1></div>
             <div className="detail-actions">
+              <button onClick={() => navigate("Nastavení")}><ArrowLeft /> Zpět na nastavení</button>
               <button className="primary" disabled={backupBusy} onClick={() => void createDatabaseBackup()}><HardDriveDownload /> Vytvořit zálohu</button>
               <button disabled={backupBusy} onClick={() => void restoreDatabaseBackup()}><Upload /> Obnovit ze zálohy</button>
             </div>
@@ -3212,6 +3340,14 @@ export default function App() {
               </div>
               <footer><span><ShieldCheck /> Pouze pro čtení</span></footer>
               <div className="form-actions">
+                {role === "Správce" && <button className="action-claim" onClick={() => {
+                  setAgendaSearch(selectedArchiveMember.insured);
+                  setAgendaMembers([]);
+                  setClaimStatusFilter("");
+                  setClaimOcFilter("");
+                  setClaimYearFilter(String(archiveYear));
+                  openAgendaClaim(selectedArchiveMember);
+                }}><Plus /> Nová pojistná událost</button>}
                 <button className="action-claim" onClick={() => void openArchivedMemberClaims(selectedArchiveMember)}>
                   <TriangleAlert /> Pojistné události
                 </button>
@@ -3324,7 +3460,8 @@ export default function App() {
           {error && <div className="message error">{error}</div>}
           {notice && <div className="message success">{notice}</div>}
           <section className="agenda-workspace">
-            <h2>Vytvořit doklad</h2>
+            <h2>{workingYear === 2027 ? "Návrh potvrzení" : "Vytvořit doklad"}</h2>
+            {workingYear === 2027 && <p>Pro rok 2027 lze zatím uložit jen dvoustránkový návrh PDF. Nezapisuje se mezi vystavené doklady.</p>}
             <form className="search-bar" onSubmit={searchAgendaMembers}>
               <Search /><input value={agendaSearch} onChange={(event) => setAgendaSearch(event.target.value)} placeholder="Jméno, evidenční číslo, kód OC nebo rodné číslo" />
               <button className="primary">Vyhledat člena</button>
@@ -3340,7 +3477,7 @@ export default function App() {
                 <div><span>Skutečně uhrazeno</span><strong>{displayCurrency(paymentDocumentBasis.paidAmount)}</strong></div>
                 <div><span>Stav</span><strong>{paymentSummary(selectedMember).label}</strong></div>
               </section>}
-              <button className="primary" disabled={saving || !paymentDocumentBasis?.certificateReady} onClick={() => void createMemberReceipt(selectedMember)}><Plus /> Vytvořit doklad</button>
+              <button className="primary" disabled={saving || !paymentDocumentBasis?.certificateReady} onClick={() => void createMemberReceipt(selectedMember)}><Plus /> {insuranceYear(selectedMember) === "2027" ? "Uložit návrh PDF" : "Vytvořit doklad"}</button>
               <div className="claims-table"><table><thead><tr><th>Datum vystavení</th><th>Datum úhrady</th><th>Rok</th><th>Částka</th><th>Stav</th><th>Akce</th></tr></thead><tbody>
                 {memberReceipts.map((receipt) => <tr key={receipt.id}><td>{displayDate(receipt.issuedOn)}</td><td>{displayDate(receipt.paidOn)}</td><td>{receipt.insuranceYear}</td><td>{displayCurrency(receipt.amount)}</td><td>{receipt.status}</td><td className="row-actions"><button title="Náhled" onClick={() => void receiptAction("open_receipt_pdf", receipt)}><FileText /></button><button title="Tisk" onClick={() => void receiptAction("open_receipt_pdf", receipt, true)}><Printer /></button><button title="Export PDF" onClick={() => void receiptAction("export_receipt_pdf", receipt)}><Upload /></button></td></tr>)}
                 {memberReceipts.length === 0 && <tr><td colSpan={6} className="empty-row">Člen zatím nemá vystavený doklad.</td></tr>}
@@ -3358,8 +3495,8 @@ export default function App() {
               <label>Základní organizace<select value={batchCertificateFilter.organization} onChange={(event) => setBatchCertificateFilter({ ...batchCertificateFilter, organization: event.target.value })}><option value="">Všechny</option>{batchCertificateOrganizations.map((organization) => <option key={organization} value={organization}>{organization}</option>)}</select></label>
             </div>
             <div className="form-actions">
-              <button className="primary" disabled={batchCertificateBusy} onClick={() => void createCertificateBatch()}><Plus /> Vytvořit hromadné potvrzení</button>
-              <button disabled={batchCertificateBusy || !batchCertificateResult?.receiptIds.length} onClick={() => void exportCertificateBatch()}><Upload /> Exportovat jedno PDF</button>
+              <button className="primary" disabled={batchCertificateBusy || !workingYear} onClick={() => void createCertificateBatch()}><Plus /> {workingYear === 2027 ? "Uložit hromadný návrh PDF" : "Vytvořit hromadné potvrzení"}</button>
+              {workingYear !== 2027 && <button disabled={batchCertificateBusy || !batchCertificateResult?.receiptIds.length} onClick={() => void exportCertificateBatch()}><Upload /> Exportovat jedno PDF</button>}
             </div>
             {batchCertificateResult && <div className="payment-summary-cards">
               <div><span>Vybráno</span><strong>{batchCertificateResult.selected}</strong></div>
@@ -3474,10 +3611,6 @@ export default function App() {
                       <button className="action-neutral" title="Řízeně ukončit aktuální pojištění" onClick={() => void deactivateMember(selectedMember)}><Archive /> Stornovat pojištění</button>
                       <button className="action-claim" title="Založit nový případ pojistné události" aria-label="Nová pojistná událost" onClick={() => openClaimForMember(selectedMember)}><Plus /> Nová pojistná událost</button>
                       <button className="action-payment" title="Připravit příkaz k úhradě" aria-label="Vygenerovat příkaz k úhradě" onClick={() => openPaymentForMember(selectedMember)}><CreditCard /> Příkaz k úhradě</button>
-                      <button className="action-neutral" onClick={()=>void exportMemberDocument(selectedMember,"application")}><FileText/> Přihláška</button>
-                      <button className="action-neutral" onClick={()=>void exportMemberDocument(selectedMember,"voucher")}><FileText/> Poukázka</button>
-                      <button className="action-neutral" onClick={()=>void exportMemberDocument(selectedMember,"envelope")}><Mail/> Obálka</button>
-                      <button className="action-neutral" onClick={()=>void exportMemberDocument(selectedMember,"label")}><FileText/> Štítek</button>
                     </>
                   )}
                   <button className="action-neutral action-back" title="Vrátit se na seznam pojištěnců" aria-label="Zpět na seznam" onClick={closeMemberDetail}><ArrowLeft /> Zpět na seznam</button>
@@ -3606,7 +3739,7 @@ export default function App() {
               )}
               {detailTab === "receipts" && (
                 <div className="member-payments-section">
-                  <header className="member-payments-header"><h2>Doklady o zaplacení</h2><button className="primary" disabled={saving} onClick={() => void createMemberReceipt(selectedMember)}><Plus /> Vytvořit nový doklad</button></header>
+                  <header className="member-payments-header"><h2>Doklady o zaplacení</h2><button className="primary" disabled={saving} onClick={() => void createMemberReceipt(selectedMember)}><Plus /> {insuranceYear(selectedMember) === "2027" ? "Uložit návrh PDF" : "Vytvořit nový doklad"}</button></header>
                   {paymentDocumentBasis && <section className="payment-summary-cards">
                     <div><span>Pojistný rok</span><strong>{paymentDocumentBasis.insuranceYear}</strong></div>
                     <div><span>Předepsané pojistné</span><strong>{displayCurrency(paymentDocumentBasis.prescribedPremium)}</strong></div>

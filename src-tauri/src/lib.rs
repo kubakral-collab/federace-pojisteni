@@ -4,6 +4,7 @@ mod current_insurance_year;
 mod database_backup;
 mod email_service;
 mod financial_documents;
+mod insurers;
 mod member_import;
 mod member_payments;
 mod migrations;
@@ -659,7 +660,7 @@ fn open_write(path: &Path) -> Result<Connection, String> {
 
 fn ensure_current_insurance_year(path: &Path) -> Result<i32, String> {
     let mut connection = open_write(path)?;
-    CurrentInsuranceYear::initialize(&mut connection, path, Local::now().year())
+    CurrentInsuranceYear::initialize(&mut connection, path, reports::prague_today().year())
 }
 
 fn member_insurance_year(connection: &Connection, row_id: i64) -> Result<i32, String> {
@@ -988,6 +989,12 @@ fn claim_member_record(
     let date = NaiveDate::parse_from_str(occurred_on.trim(), "%Y-%m-%d")
         .map_err(|_| "Vyplňte platné datum vzniku pojistné události.".to_string())?;
     let year = date.year();
+    // Prefer the selected record, even when two people share a personal ID.
+    if member_insurance_year(connection, selected_row_id)? == year {
+        return current_member_record(connection, selected_row_id, year)
+            .map(|member| (member, year))
+            .map_err(|_| "Vybraný pojistný záznam se nepodařilo načíst.".to_string());
+    }
     let personal_id: String = connection
         .query_row(
             r#"SELECT TRIM(COALESCE("RodnéČíslo",'')) FROM "Seznam" WHERE rowid=?1"#,
@@ -1546,7 +1553,12 @@ fn prepare_next_insurance_year(app: AppHandle, state: State<'_, AppState>) -> Re
     let target = CurrentInsuranceYear::active(&connection)
         .map_err(|_| "Pojistný rok se nepodařilo načíst.".to_string())?
         + 1;
-    CurrentInsuranceYear::prepare(&mut connection, &path, target)
+    CurrentInsuranceYear::prepare(
+        &mut connection,
+        &path,
+        target,
+        reports::prague_today().year(),
+    )
 }
 
 #[tauri::command]
@@ -1994,6 +2006,7 @@ fn update_current_member(
     let path = working_database_path(&app)?;
     ensure_current_insurance_year(&path)?;
     let active_year = member_insurance_year(&open_read_only(&path)?, member.row_id)?;
+    validate_working_year(&open_read_only(&path)?, active_year)?;
     let row_id = member.row_id;
     update_current_member_record(&path, &user, active_year, member)?;
     let connection = open_read_only(&path)?;
@@ -2016,6 +2029,7 @@ fn deactivate_current_member(
     let path = working_database_path(&app)?;
     ensure_current_insurance_year(&path)?;
     let active_year = member_insurance_year(&open_read_only(&path)?, row_id)?;
+    validate_working_year(&open_read_only(&path)?, active_year)?;
     deactivate_current_member_at(&path, &user, active_year, row_id, reason)
 }
 
@@ -2327,6 +2341,7 @@ fn export_insurer_overview_pdf(
 
 #[tauri::command]
 fn list_tariff_rates(
+    insurer: String,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<tariffs::TariffRate>, String> {
@@ -2334,18 +2349,33 @@ fn list_tariff_rates(
     let path = working_database_path(&app)?;
     ensure_current_insurance_year(&path)?;
     let connection = open_read_only(&path)?;
-    tariffs::list(&connection).map_err(|_| "Sazby pojistného se nepodařilo načíst.".to_string())
+    tariffs::list(&connection, insurers::tariff_owner(&connection, &insurer)?)
+        .map_err(|_| "Sazby pojistného se nepodařilo načíst.".to_string())
 }
 
 #[tauri::command]
 fn save_tariff_rate(
+    insurer: String,
     app: AppHandle,
     state: State<'_, AppState>,
     rate: tariffs::TariffRateInput,
 ) -> Result<i64, String> {
     let user = require_admin(&state)?;
     let path = working_database_path(&app)?;
+    ensure_current_insurance_year(&path)?;
     let mut connection = open_write(&path)?;
+    if let Some(owner) = insurers::tariff_owner(&connection, &insurer)? {
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| FRIENDLY_DATABASE_ERROR.to_string())?;
+        let id = tariffs::save_for(&tx, Some(owner), rate)?;
+        tx.execute(r#"INSERT INTO "AuditLog" ("DatumČas","Uživatel","Operace","IdentifikátorPojištěnce","Výsledek")
+             VALUES(datetime('now'),?1,'ZMĚNA SAZBY',?2,'OK')"#,params![user,format!("pojistovna={owner};sazba={id}")])
+             .map_err(|_| FRIENDLY_DATABASE_ERROR.to_string())?;
+        tx.commit()
+            .map_err(|_| FRIENDLY_DATABASE_ERROR.to_string())?;
+        return Ok(id);
+    }
     let propagation = tariff_propagation_plan(&connection, &rate)?;
     if propagation.record_count > 0 {
         backup_before_tariff_change(&path, propagation.insurance_year)?;
@@ -2367,6 +2397,18 @@ fn tariff_propagation_plan(
     let insurance_year = NaiveDate::parse_from_str(rate.valid_from.trim(), "%Y-%m-%d")
         .map_err(|_| "Zkontrolujte datum platnosti od.".to_string())?
         .year();
+    let archived: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM PojistnaObdobi WHERE Rok=?1 AND Stav='UZAVRENO')",
+            [insurance_year],
+            |row| row.get(0),
+        )
+        .map_err(|_| "Stav pojistného roku se nepodařilo ověřit.".to_string())?;
+    if archived {
+        return Err(format!(
+            "Rok {insurance_year} je v archivu. Pojistné nelze přepočítat."
+        ));
+    }
     let parameters = params![
         insurance_year,
         rate.category.trim(),
@@ -2592,6 +2634,23 @@ fn payment_order_draft(
         settings_complete: payments::settings_complete(&settings),
         validation_errors,
     })
+}
+
+#[tauri::command]
+fn list_insurers(app: AppHandle, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    authenticated_user(&state)?;
+    insurers::list(&open_read_only(&working_database_path(&app)?)?)
+        .map_err(|_| "Pojišťovny se nepodařilo načíst.".to_string())
+}
+
+#[tauri::command]
+fn create_insurer(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Vec<String>, String> {
+    require_admin(&state)?;
+    insurers::create(&mut open_write(&working_database_path(&app)?)?, &name)
 }
 
 #[tauri::command]
@@ -2887,6 +2946,45 @@ fn certificate_batch_filename(year: i32, organizations: &BTreeSet<String>) -> St
 }
 
 #[tauri::command]
+fn export_certificate_draft(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    row_id: Option<i64>,
+    filter: Option<BatchCertificateFilter>,
+) -> Result<Option<String>, String> {
+    require_admin(&state)?;
+    let path = working_database_path(&app)?;
+    let db = open_read_only(&path)?;
+    let year = receipts::DRAFT_YEAR;
+    let ids = match (row_id, filter) {
+        (Some(id), None) => vec![id],
+        (None, Some(f)) if f.insurance_year == Some(year) => {
+            validate_working_year(&db, year)?;
+            certificate_batch_row_ids(
+                &db,
+                year,
+                f.paid_from.as_deref().unwrap_or_default(),
+                f.organization_code.as_deref().unwrap_or_default(),
+                f.organization.as_deref().unwrap_or_default(),
+            )?
+        }
+        _ => return Err("Neplatný výběr pro návrh potvrzení.".into()),
+    };
+    let bytes = receipts::draft_pdf(&db, &ids)?;
+    let Some(destination) = rfd::FileDialog::new()
+        .set_title("Uložit návrh potvrzení")
+        .add_filter("PDF", &["pdf"])
+        .set_file_name(&format!("Navrh_potvrzeni_{year}_{}.pdf", ids.len()))
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    fs::write(&destination, bytes)
+        .map_err(|_| "Návrh potvrzení se nepodařilo uložit.".to_string())?;
+    Ok(Some(destination.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
 fn create_certificate_batch(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2897,6 +2995,7 @@ fn create_certificate_batch(
     let default_year = ensure_current_insurance_year(&path)?;
     let connection = open_write(&path)?;
     let year = validate_working_year(&connection, filter.insurance_year.unwrap_or(default_year))?;
+    receipts::validate_template_year(year)?;
     let paid_from = filter.paid_from.unwrap_or_default();
     let organization_code = filter.organization_code.unwrap_or_default();
     let organization = filter.organization.unwrap_or_default();
@@ -3311,6 +3410,17 @@ fn show_pdf_print_dialog(
             .print()
             .map_err(|_| "Tiskový dialog se nepodařilo otevřít.".to_string())
     }
+}
+
+#[tauri::command]
+fn list_report_organizations(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    authenticated_user(&state)?;
+    let connection = open_read_only(&working_database_path(&app)?)?;
+    reports::organizations(&connection)
+        .map_err(|_| "Základní organizace se nepodařilo načíst.".to_string())
 }
 
 #[tauri::command]
@@ -3939,6 +4049,8 @@ pub fn run() {
             save_tariff_rate,
             get_payment_settings,
             save_payment_settings,
+            list_insurers,
+            create_insurer,
             get_email_settings,
             save_email_settings,
             get_receipt_settings,
@@ -3955,6 +4067,7 @@ pub fn run() {
             list_receipts,
             create_receipt,
             list_certificate_organizations,
+            export_certificate_draft,
             create_certificate_batch,
             export_certificate_batch,
             get_payment_document_basis,
@@ -3966,6 +4079,7 @@ pub fn run() {
             open_generated_pdf,
             print_generated_pdf,
             show_pdf_print_dialog,
+            list_report_organizations,
             preview_operational_report,
             list_legacy_report_history,
             export_operational_report,
@@ -4575,6 +4689,57 @@ mod tests {
     }
 
     #[test]
+    fn late_year_creation_archives_only_after_success_and_allows_december_claims() {
+        let (_dir, path) = synthetic_database();
+        let mut c = open_write(&path).unwrap();
+        assert_eq!(
+            CurrentInsuranceYear::initialize(&mut c, &path, 2027).unwrap(),
+            2026
+        );
+        assert!(validate_working_year(&c, 2026).is_ok());
+        let row: i64 = c.query_row("SELECT rowid FROM Seznam WHERE RodnéČíslo='TEST-0001' AND pojisteni_rok(PojištěníOd)=2026",[],|r|r.get(0)).unwrap();
+        let draft = |closed: Option<&str>| {
+            serde_json::from_value::<claims::NewClaim>(serde_json::json!({
+                "insuranceRowId":row,"occurredOn":"2026-12-20","reportedOn":"2026-12-21",
+                "description":"test","closedOn": closed
+            }))
+            .unwrap()
+        };
+        let id = claims::create(&path, 2026001, 2026, draft(None), "test").unwrap();
+        CurrentInsuranceYear::prepare(&mut c, &path, 2027, 2027).unwrap();
+        assert!(validate_working_year(&c, 2026).is_err());
+        assert!(validate_working_year(&c, 2027).is_ok());
+        assert!(archive_years(&c)
+            .unwrap()
+            .iter()
+            .any(|a| a.year == 2026 && a.record_count == 60));
+        let (member, year) = claim_member_record(&c, row, "2026-12-20").unwrap();
+        assert_eq!((member.row_id, year), (row, 2026));
+        claims::update(&path, id, 2026001, year, draft(Some("2027-01-05")), "test").unwrap();
+        let late = claims::create(&path, 2026001, year, draft(None), "test").unwrap();
+        let saved = claims::list_for_member(&c, 2026001).unwrap();
+        assert!(saved.iter().any(|v| v.id == id
+            && v.closed_on.as_deref() == Some("2027-01-05")
+            && v.insurance_year == Some(2026)));
+        assert!(saved
+            .iter()
+            .any(|v| v.id == late && v.insurance_year == Some(2026)));
+        let filter = reports::ReportFilter {
+            kind: "zo".into(),
+            year: 2026,
+            organization: None,
+            organization_code: None,
+            search: None,
+            date_from: None,
+            date_to: None,
+        };
+        let report = reports::preview(&c, &filter).unwrap();
+        assert_eq!(report.rows.len(), 60);
+        reports::pdf(&report, &_dir.path().join("archive.pdf")).unwrap();
+        assert_eq!(member.premium.as_deref(), Some("495"));
+    }
+
+    #[test]
     fn yearly_roll_forward_is_transactional_backed_up_and_idempotent() {
         let directory = std::env::temp_dir().join(format!(
             "pojisteni-period-test-{}-{}",
@@ -4627,7 +4792,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            CurrentInsuranceYear::prepare(&mut connection, &database, 2027).unwrap(),
+            CurrentInsuranceYear::prepare(&mut connection, &database, 2027, 2026).unwrap(),
             2027
         );
         let open_years: Vec<i32> = connection
@@ -4728,7 +4893,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tariff_mismatches, 0);
-        assert!(CurrentInsuranceYear::prepare(&mut connection, &database, 2027).is_err());
+        assert!(CurrentInsuranceYear::prepare(&mut connection, &database, 2027, 2026).is_err());
         let after_repeat: i64 = connection
             .query_row(
                 r#"SELECT COUNT(*) FROM "Seznam"
@@ -4739,11 +4904,12 @@ mod tests {
             .unwrap();
         assert_eq!(after_repeat, eligible);
         CurrentInsuranceYear::initialize(&mut connection, &database, 2027).unwrap();
+        CurrentInsuranceYear::initialize(&mut connection, &database, 2027).unwrap();
         let statuses: Vec<(i32,String)> = connection.prepare(r#"SELECT "Rok","Stav" FROM "PojistnaObdobi" WHERE "Rok" IN (2026,2027) ORDER BY "Rok""#).unwrap()
             .query_map([], |row| Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert_eq!(
             statuses,
-            vec![(2026, "AKTIVNI".into()), (2027, "AKTIVNI".into())]
+            vec![(2026, "UZAVRENO".into()), (2027, "AKTIVNI".into())]
         );
         let backup = directory
             .join("backups")
@@ -4774,7 +4940,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert!(CurrentInsuranceYear::prepare(&mut connection, &database, 2028).is_err());
+        assert!(CurrentInsuranceYear::prepare(&mut connection, &database, 2028, 2028).is_err());
         assert_eq!(
             connection
                 .query_row(
@@ -4816,6 +4982,46 @@ mod tests {
                 .contains("PredZalozenimRoku_2028")));
         drop(connection);
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn report_organizations_cover_all_years_and_match_trimmed_names() {
+        let (_directory, database) = synthetic_database();
+        let connection = open_write(&database).unwrap();
+        connection
+            .execute_batch(
+                r#"
+            DELETE FROM "Seznam";
+            INSERT INTO "Seznam" ("Identifikátor", "PojištěníOd", "ZO") VALUES
+                (1, '2026-01-01', ' Tábor '), (2, '2026-01-01', 'Tábor'),
+                (3, '2025-01-01', 'Brno'), (4, '2026-01-01', '  '),
+                (5, '2026-01-01', NULL), (6, '2025-01-01', 'Tábor');
+        "#,
+            )
+            .unwrap();
+        let mut names = reports::organizations(&connection).unwrap();
+        names.sort();
+        assert_eq!(names, ["Brno", "Tábor"]);
+        for kind in ["zo", "contacts"] {
+            let mut filter = reports::ReportFilter {
+                kind: kind.into(),
+                year: 2026,
+                organization: Some("Tábor".into()),
+                organization_code: None,
+                date_from: None,
+                date_to: None,
+                search: None,
+            };
+            assert_eq!(
+                reports::preview(&connection, &filter).unwrap().rows.len(),
+                2
+            );
+            filter.organization = Some(String::new());
+            assert_eq!(
+                reports::preview(&connection, &filter).unwrap().rows.len(),
+                4
+            );
+        }
     }
 
     #[test]
@@ -5010,7 +5216,7 @@ mod tests {
             )
             .unwrap();
         tariffs::ensure_schema(&connection).unwrap();
-        let original = tariffs::list(&connection)
+        let original = tariffs::list(&connection, None)
             .unwrap()
             .into_iter()
             .find(|rate| {
@@ -5159,7 +5365,7 @@ mod tests {
                VALUES(?1,1,'2025-12-01','2026-01-01','B',0,200000,495,X'25504446','hash')"#,
             [row_id],
         ).unwrap();
-        let original = tariffs::list(&connection)
+        let original = tariffs::list(&connection, None)
             .unwrap()
             .into_iter()
             .find(|rate| {
